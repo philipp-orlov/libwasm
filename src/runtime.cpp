@@ -14,6 +14,8 @@ namespace detail {
 
 void trap(Trap code)
 {
+    if (threadState().inNative)
+        jitRaise(int(code));
     throw Error(Error::Kind::Trap, toString(code), code);
 }
 
@@ -38,8 +40,6 @@ ThreadState& threadState() noexcept
 namespace {
 constexpr std::size_t kGuardReservation = (std::size_t(8) << 30) + kPageSize;  // any 32-bit address plus any 32-bit offset
 }
-
-bool guardedMemory() noexcept;  // engine.cpp
 
 MemoryData::MemoryData(const MemoryType& type)
 {
@@ -67,21 +67,28 @@ MemoryData::MemoryData(const MemoryType& type)
         }
     }
     size = std::size_t(pages) * kPageSize;
-    if (size) {
+    bool ok = !guardedMemory() || faultRangeAdd(false, base, reserved);
+    if (ok && size) {
         try {
             sys::vmCommit(base, size);
         } catch (const std::exception&) {
-            sys::vmUnmap(base, reserved);
-            base = nullptr;
-            throw Error(Error::Kind::Range, "out of memory");
+            ok = false;
         }
+    }
+    if (!ok) {
+        faultRangeRemove(false, base);
+        sys::vmUnmap(base, reserved);
+        base = nullptr;
+        throw Error(Error::Kind::Range, "out of memory");
     }
 }
 
 MemoryData::~MemoryData()
 {
-    if (base)
+    if (base) {
+        faultRangeRemove(false, base);
         sys::vmUnmap(base, reserved);
+    }
 }
 
 std::int64_t MemoryData::grow(std::uint32_t delta)
@@ -159,6 +166,22 @@ std::int64_t TableData::grow(std::uint32_t delta, void* init)
 }
 
 // --------------------------------------------------------------- instance ---
+
+InstanceData* InstanceData::create(std::size_t globals)
+{
+    void* raw = ::operator new(sizeof(InstanceData) + globals * sizeof(Val));
+    InstanceData* inst = new (raw) InstanceData();
+    std::memset(static_cast<void*>(inst->ownCells()), 0, globals * sizeof(Val));
+    return inst;
+}
+
+void InstanceData::destroy(InstanceData* inst) noexcept
+{
+    if (!inst)
+        return;
+    inst->~InstanceData();
+    ::operator delete(static_cast<void*>(inst));
+}
 
 InstanceData::~InstanceData()
 {
@@ -322,6 +345,10 @@ void invoke(FuncRef* f, Val* slots)
 {
     if (f->host) {
         callHost(f, slots);
+        return;
+    }
+    if (nativeCode()) {
+        jitInvoke(f, slots);
         return;
     }
     ThreadState& ts = threadState();

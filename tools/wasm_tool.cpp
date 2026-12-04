@@ -82,6 +82,22 @@ static int invoke(int argc, char** argv)
 
 int main(int argc, char** argv)
 {
+    // Options before the command: --interpreter, --explicit (bounds checks in the code), --eager.
+    wasm::Config config;
+    while (argc >= 2 && argv[1][0] == '-') {
+        if (std::strcmp(argv[1], "--interpreter") == 0)
+            config.backend = wasm::Config::Backend::Interpreter;
+        else if (std::strcmp(argv[1], "--explicit") == 0)
+            config.bounds = wasm::Config::Bounds::Explicit;
+        else if (std::strcmp(argv[1], "--eager") == 0)
+            config.eager = true;
+        else
+            break;
+        ++argv;
+        --argc;
+    }
+    wasm::configure(config);
+
     if (argc >= 3 && std::strcmp(argv[1], "validate") == 0) {
         int status = 0;
         for (int i = 2; i < argc; ++i) {

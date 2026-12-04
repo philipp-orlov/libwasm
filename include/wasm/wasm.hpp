@@ -151,6 +151,7 @@ enum class Trap : std::uint8_t
     StackExhausted,
     NullReference,
     HostError,              ///< a host function threw; the exception it threw is thrown again
+    OutOfMemory,            ///< no room for the compiled code of a function
     Count
 };
 const char* toString(Trap) noexcept;

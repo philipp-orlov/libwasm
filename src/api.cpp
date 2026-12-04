@@ -20,9 +20,20 @@ Config gConfig;
 bool gFrozen = false;
 }  // namespace
 
+bool nativeCode() noexcept
+{
+    static const bool on = [] {
+        gFrozen = true;
+        return gConfig.backend != Config::Backend::Interpreter && jitAvailable();
+    }();
+    return on;
+}
+
 bool guardedMemory() noexcept
 {
-    return false;  // native code is not in this build yet
+    static const bool on = nativeCode() && gConfig.bounds != Config::Bounds::Explicit && sizeof(void*) == 8 &&
+                           installFaultHandler([](int trap) { jitRaise(trap); });
+    return on;
 }
 
 struct Access
@@ -67,7 +78,8 @@ struct Access
     {
         std::shared_ptr<Instance> i(new Instance());
         i->module_ = std::move(module);
-        i->data_ = new InstanceData();
+        const ModuleData& m = *i->module_->data();
+        i->data_ = InstanceData::create(m.globals.size() - m.numImportedGlobals);
         i->data_->self = i;
         return i;
     }
@@ -85,7 +97,7 @@ void configure(const Config& c)
         throw std::logic_error("wasm::configure after a module was compiled");
     detail::gConfig = c;
 }
-const char* backendName() noexcept { return "interpreter"; }
+const char* backendName() noexcept { return detail::nativeCode() ? "arm64" : "interpreter"; }
 
 // ----------------------------------------------------------------- module ---
 
@@ -102,6 +114,13 @@ std::shared_ptr<Module> Module::compile(const void* bytes, std::size_t size)
     detail::decodeModule(*data);
     data->code = new detail::CodeData();
     data->code->ifuncs.assign(data->bodies.size(), nullptr);
+    if (detail::nativeCode()) {
+        if (!detail::jitInitModule(*data, *data->code))
+            throw Error(Error::Kind::Range, "out of memory for compiled code");
+        if (config().eager)
+            for (std::uint32_t i = 0; i < data->bodies.size(); ++i)
+                detail::jitCompile(*data, i);
+    }
     Access::data(*module) = std::move(data);
     return module;
 }
@@ -220,18 +239,19 @@ std::shared_ptr<Global> Global::create(const GlobalType& type, Val value)
 {
     auto data = std::make_shared<detail::GlobalData>();
     data->type = type;
-    data->value = value;
+    data->cell = &data->own;
+    data->own = value;
     keepRef(*data, isRef(type.type) ? value.ref : nullptr);
     return Access::global(data.get(), data);
 }
 GlobalType Global::type() const noexcept { return data_->type; }
-Val Global::get() const noexcept { return data_->value; }
+Val Global::get() const noexcept { return *data_->cell; }
 void Global::set(Val value)
 {
     if (!data_->type.isMutable)
         throw std::logic_error("wasm::Global::set of an immutable global");
     keepRef(*data_, isRef(data_->type.type) ? value.ref : nullptr);
-    data_->value = value;
+    *data_->cell = value;
 }
 
 // --------------------------------------------------------------- function ---
@@ -249,6 +269,11 @@ std::shared_ptr<Function> Function::create(const FuncType& type, HostFunction fn
     host->hostRef.typeId = detail::internType(type);
     host->hostRef.type = &host->hostType;
     host->hostRef.host = &host->hostFn;
+    if (detail::nativeCode()) {
+        host->hostRef.entry = detail::jitHostEntry(type);
+        if (!host->hostRef.entry)
+            throw Error(Error::Kind::Range, "out of memory for compiled code");
+    }
     return Access::function(&host->hostRef);
 }
 const FuncType& Function::type() const noexcept { return *ref_->type; }
@@ -274,7 +299,7 @@ std::shared_ptr<Function> Function::fromRef(void* ref) { return Access::function
 Instance::Instance() = default;
 Instance::~Instance()
 {
-    delete data_;
+    detail::InstanceData::destroy(data_);
 }
 
 namespace {
@@ -346,7 +371,7 @@ std::shared_ptr<Instance> Instance::create(std::shared_ptr<Module> module, const
                 detail::GlobalData* g = e.global->data_ptr();
                 if (g->type.type != want.type.global.type || g->type.isMutable != want.type.global.isMutable)
                     detail::linkError(importName(want) + ": incompatible import type (global)");
-                d.globalCells[decl.index] = &g->value;
+                d.globalCells[decl.index] = g->cell;
                 break;
             }
         }
@@ -360,6 +385,8 @@ std::shared_ptr<Instance> Instance::create(std::shared_ptr<Module> module, const
         f.index = m.numImportedFuncs + i;
         f.typeId = m.typeIds[m.funcTypes[f.index]];
         f.type = &m.funcType(f.index);
+        if (detail::nativeCode())
+            f.entry = m.code->stub(f.index - m.numImportedFuncs);
         d.funcPtrs[f.index] = &f;
     }
     d.funcs = d.funcPtrs.data();
@@ -385,9 +412,10 @@ std::shared_ptr<Instance> Instance::create(std::shared_ptr<Module> module, const
         detail::GlobalData& g = d.ownGlobals[i - m.numImportedGlobals];
         g.type = m.globals[i].type;
         g.owner = &d;
-        d.globalCells[i] = &g.value;
-        g.value = detail::evalConst(d, m.globals[i].init);
-        keepRef(g, isRef(g.type.type) ? g.value.ref : nullptr);
+        g.cell = d.ownCells() + (i - m.numImportedGlobals);
+        d.globalCells[i] = g.cell;
+        *g.cell = detail::evalConst(d, m.globals[i].init);
+        keepRef(g, isRef(g.type.type) ? g.cell->ref : nullptr);
     }
     d.droppedElems.assign(m.elems.size(), false);
     d.droppedDatas.assign(m.datas.size(), false);

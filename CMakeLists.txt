@@ -45,6 +45,7 @@ set(WASM_SOURCES
     src/interp.cpp
     src/runtime.cpp
     src/platform.cpp
+    src/arm64/codegen.cpp
     src/api.cpp
 )
 
@@ -66,4 +67,7 @@ endif()
 
 if(WASM_BUILD_TESTS AND CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     enable_testing()
+    add_executable(spec_runner tests/spec_runner.cpp)
+    target_link_libraries(spec_runner PRIVATE wasm::wasm)
+    core_target_defaults(spec_runner)
 endif()

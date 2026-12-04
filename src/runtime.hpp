@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "module.hpp"
+#include "platform.hpp"
 
 namespace wasm {
 namespace detail {
@@ -49,6 +50,7 @@ struct FuncRef
     std::uint32_t index = 0;           ///< in the function index space of its instance
     const FuncType* type = nullptr;
     const HostFunction* host = nullptr;  ///< set for a host function
+    void* enter = nullptr;               ///< the way in from C++ for its type, once it was called from there
 };
 
 struct TableData
@@ -72,18 +74,25 @@ struct TableData
 
 struct GlobalData
 {
-    Val value;
+    Val* cell = nullptr;  ///< where the value is: `own`, or the instance's storage for a global a module defines
+    Val own;
     GlobalType type;
     InstanceData* owner = nullptr;
     std::shared_ptr<void> keep;
-    GlobalData() { value.u64 = 0; }
+    GlobalData() { own.u64 = 0; }
 };
 
 /// A host function as native code and the interpreter see it: the head of an InstanceData (so that a call can
 /// switch to it as to an instance), then the function.
 struct HostData;
 
-struct Activation;
+/// One entry into native code: where a trap continues (the entry thunk writes the first two).
+struct Activation
+{
+    void* sp = nullptr;
+    void* resume = nullptr;
+    Activation* prev = nullptr;
+};
 
 /// One per thread: what is running.
 struct ThreadState
@@ -94,13 +103,14 @@ struct ThreadState
     std::size_t interpStackSize = 0;
     std::size_t interpTop = 0;
     void* stackLimit = nullptr;  ///< the lowest address native frames may reach
+    bool inNative = false;       ///< compiled code is running: a trap unwinds to the activation, with no C++ exception
     ~ThreadState();
 };
 ThreadState& threadState() noexcept;
 
-struct InstanceData
+/// The part of an instance that native code reads, at these offsets (arm64/codegen.cpp).
+struct InstanceHead
 {
-    // ---- read by native code at these offsets (arm64/emit.cpp) ----
     std::uint8_t* memBase = nullptr;   // 0
     std::uint64_t memSize = 0;         // 8
     void* stackLimit = nullptr;        // 16
@@ -109,7 +119,10 @@ struct InstanceData
     TableData** tables = nullptr;      // 40
     FuncRef** funcs = nullptr;         // 48: every function of the index space
     Val** globalPtrs = nullptr;        // 56: every global's cell
-    // ---- the rest is C++'s ----
+};
+
+struct InstanceData : InstanceHead
+{
     const ModuleData* module = nullptr;
     MemoryData* memory = nullptr;
     std::weak_ptr<Instance> self;
@@ -128,6 +141,11 @@ struct InstanceData
     std::weak_ptr<void> hostSelf;
 
     ~InstanceData();
+    /// An instance with room behind it for `globals` values: native code reads a module's own global at a fixed
+    /// offset from the instance.
+    static InstanceData* create(std::size_t globals);
+    static void destroy(InstanceData* inst) noexcept;
+    Val* ownCells() noexcept { return reinterpret_cast<Val*>(this + 1); }
 };
 
 inline constexpr std::size_t kInstMemBase = 0, kInstMemSize = 8, kInstStackLimit = 16, kInstTable0 = 24, kInstTables = 40,
@@ -167,8 +185,30 @@ struct CodeData
 {
     std::mutex lock;
     std::vector<IFunc*> ifuncs;  ///< the interpreter's code of each defined function, made at its first call
+    // Native code: one region for the module, so that a call is a direct branch. It starts with a stub for each
+    // function, which compiles the function at its first call and is then a branch to its code.
+    CodeRegion region;
+    std::size_t used = 0;
+    std::vector<void*> entries;  ///< the code of each defined function, once compiled
+    void* lazyCommon = nullptr;
     ~CodeData();
+    void* stub(std::uint32_t definedIndex) const noexcept { return region.rx + std::size_t(definedIndex) * 12; }
 };
+
+/// Whether this process runs native code, and whether memories are guarded (engine.cpp).
+bool nativeCode() noexcept;
+bool guardedMemory() noexcept;
+
+// ---- the native back end (arm64/codegen.cpp; stubs that say "not here" on other machines) ----
+bool jitAvailable() noexcept;
+/// Makes the module's code region and stubs. False when there is no memory for it.
+bool jitInitModule(const ModuleData& m, CodeData& code);
+/// Compiles defined function `index` now, if it is not compiled yet.
+void jitCompile(const ModuleData& m, std::uint32_t index);
+void jitInvoke(FuncRef* f, Val* slots);
+/// The native entry of a host function of this type.
+void* jitHostEntry(const FuncType& type);
+[[noreturn]] void jitRaise(int trap);
 
 /// The interpreter (interp.cpp): runs defined function `index` of `inst` on `frame`, whose first slots hold the
 /// arguments and receive the results.

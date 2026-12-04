@@ -46,8 +46,8 @@ inline bool hasPlace(const Node& n) noexcept { return n.type != 0 && !(n.flags &
 
 void allocate(const Graph& g, const AllocConfig& config, Allocation& out);
 
-/// A set of moves that happen at once, as a sequence: `move(to, from)` for each, and `swapOrBreak` is not needed because
-/// a cycle is broken through `scratch` (a place nothing else uses).
+/// A set of moves that happen at once, written as a sequence of `move(to, from)`; a cycle is broken through a spare
+/// place.
 struct ParallelMove
 {
     struct Item
@@ -60,9 +60,10 @@ struct ParallelMove
         if (to != from)
             items.push_back({to, from});
     }
-    /// Emits the moves in an order that reads every source before it is overwritten.
-    template <class F>
-    void resolve(std::int64_t scratch, F&& move)
+    /// Emits the moves in an order that reads every source before it is overwritten. `scratchFor(from)` names the
+    /// spare place for a value that sits in `from`.
+    template <class S, class F>
+    void resolve(S&& scratchFor, F&& move)
     {
         std::size_t left = items.size();
         std::vector<bool> done(items.size(), false);
@@ -90,8 +91,9 @@ struct ParallelMove
                 for (std::size_t i = 0; i < items.size(); ++i) {
                     if (done[i])
                         continue;
-                    move(scratch, items[i].from);
                     const std::int64_t was = items[i].from;
+                    const std::int64_t scratch = scratchFor(was);
+                    move(scratch, was);
                     for (std::size_t k = 0; k < items.size(); ++k)
                         if (!done[k] && items[k].from == was)
                             items[k].from = scratch;

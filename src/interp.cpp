@@ -50,6 +50,9 @@ CodeData::~CodeData()
 {
     for (IFunc* f : ifuncs)
         delete f;
+    if (region.rx)
+        faultRangeRemove(true, region.rx);
+    codeRegionDestroy(region);
 }
 
 namespace {
@@ -100,7 +103,8 @@ struct Compiler
         ParallelMove pm;
         for (std::uint32_t phi : tb.phis)
             pm.add(slot(phi), slot(g.extra[g.nodes[phi].aux + k]));
-        pm.resolve(scratch, [&](std::int64_t to_, std::int64_t from_) { emit(IMove, std::uint32_t(to_), std::uint32_t(from_)); });
+        pm.resolve([&](std::int64_t) { return std::int64_t(scratch); },
+                   [&](std::int64_t to_, std::int64_t from_) { emit(IMove, std::uint32_t(to_), std::uint32_t(from_)); });
     }
 
     void run()
@@ -169,7 +173,8 @@ struct Compiler
                 ParallelMove pm;
                 for (std::uint32_t i = 0; i < n.d; ++i)
                     pm.add(i, slot(g.extra[n.aux + i]));
-                pm.resolve(scratch, [&](std::int64_t to, std::int64_t from) { emit(IMove, std::uint32_t(to), std::uint32_t(from)); });
+                pm.resolve([&](std::int64_t) { return std::int64_t(scratch); },
+                           [&](std::int64_t to, std::int64_t from) { emit(IMove, std::uint32_t(to), std::uint32_t(from)); });
                 emit(IRet);
                 return;
             }

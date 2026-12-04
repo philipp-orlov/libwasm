@@ -52,6 +52,7 @@ const char* toString(Trap t) noexcept
         case Trap::StackExhausted: return "call stack exhausted";
         case Trap::NullReference: return "null reference";
         case Trap::HostError: return "host function failed";
+        case Trap::OutOfMemory: return "out of memory for compiled code";
         case Trap::Count: break;
     }
     return "?";
