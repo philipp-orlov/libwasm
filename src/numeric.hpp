@@ -71,6 +71,17 @@ inline F fmax(F a, F b)
     return a > b ? a : b;
 }
 
+// Rounding to an integer value. A NaN comes out quiet: glibc's floor, ceil and trunc on x86-64 give a signalling NaN back
+// as it came, where the instructions of arm64 and SSE4.1 quiet it.
+template <class F>
+inline F fceil(F a) { return a != a ? a + a : std::ceil(a); }
+template <class F>
+inline F ffloor(F a) { return a != a ? a + a : std::floor(a); }
+template <class F>
+inline F ftrunc(F a) { return a != a ? a + a : std::trunc(a); }
+template <class F>
+inline F fnearest(F a) { return a != a ? a + a : std::nearbyint(a); }
+
 // Truncation toward zero. The bounds are the first values out of range, exact in both float types.
 template <class I, class F>
 inline bool truncInRange(F x)

@@ -359,11 +359,20 @@ void invoke(FuncRef* f, Val* slots)
         ts.interpStack = new Val[kSlots];
         ts.interpStackSize = kSlots;
     }
-    // The native stack the interpreter's own frames may use.
-    char here;
-    char* limit = &here - config().maxStack;
-    if (char* lowest = static_cast<char*>(stackLowest()))
-        limit = std::max(limit, lowest + 65536);
+    // The native stack the interpreter's own frames may use, set at the outermost entry (a call from a host function
+    // keeps it). The lowest address of the stack is asked for once a thread: glibc's question is a system call.
+    void* limit = ts.stackLimit;
+    if (!limit) {
+        char here;
+        char* l = &here - config().maxStack;
+        if (!ts.stackLowKnown) {
+            ts.stackLow = static_cast<char*>(stackLowest());
+            ts.stackLowKnown = true;
+        }
+        if (ts.stackLow)
+            l = std::max(l, ts.stackLow + 65536);
+        limit = l;
+    }
     struct Restore
     {
         void* limit;
