@@ -116,8 +116,16 @@ struct ThreadState
 #else
 #define WASM_STACK_HERE() (static_cast<char*>(__builtin_frame_address(0)))
 #endif
-/// This thread's state. (A pointer with no constructor, so that the way to it has no guard.)
-extern thread_local ThreadState* tThreadState;
+/// This thread's state. (A pointer with no constructor, so that the way to it has no guard. The declaration says so: else
+/// each access outside runtime.cpp calls a wrapper that asks for a dynamic initializer.)
+#if defined(__clang__)
+#define WASM_CONSTANT_INIT [[clang::require_constant_initialization]]
+#elif defined(__GNUC__) && __GNUC__ >= 10
+#define WASM_CONSTANT_INIT __constinit
+#else
+#define WASM_CONSTANT_INIT
+#endif
+WASM_CONSTANT_INIT extern thread_local ThreadState* tThreadState;
 ThreadState& threadStateSlow() noexcept;
 inline ThreadState& threadState() noexcept
 {
@@ -222,6 +230,8 @@ struct CodeData
 /// Whether this process runs native code, and whether memories are guarded (engine.cpp).
 /// 0 until the first question, then 1 (native code) or -1.
 extern int gNativeCode;
+/// What configure set (api.cpp). (wasm::config() is a call into api.cpp; an entry from the host reads it every time.)
+extern Config gConfig;
 bool nativeCodeSlow() noexcept;
 inline bool nativeCode() noexcept { return gNativeCode ? gNativeCode > 0 : nativeCodeSlow(); }
 bool guardedMemory() noexcept;

@@ -1892,7 +1892,7 @@ void jitInvoke(FuncRef* f, Val* slots)
     if (outer) {
         // What native frames may use of this thread's stack; the rest is for the functions of the host and the runtime.
         char here;
-        char* limit = &here - config().maxStack;
+        char* limit = &here - gConfig.maxStack;
         if (!ts.stackLowKnown) {
             ts.stackLow = static_cast<char*>(stackLowest());
             ts.stackLowKnown = true;

@@ -29,7 +29,7 @@ ThreadState::~ThreadState()
     delete[] interpStack;
 }
 
-thread_local ThreadState* tThreadState = nullptr;
+WASM_CONSTANT_INIT thread_local ThreadState* tThreadState = nullptr;
 ThreadState& threadStateSlow() noexcept
 {
     static thread_local ThreadState state;

@@ -15,8 +15,8 @@ ModuleData::~ModuleData()
     delete code;
 }
 
-namespace {
 Config gConfig;
+namespace {
 bool gFrozen = false;
 }  // namespace
 
@@ -287,7 +287,14 @@ std::shared_ptr<Function> Function::create(const FuncType& type, HostFunction fn
 }
 const FuncType& Function::type() const noexcept { return *ref_->type; }
 std::uint32_t Function::index() const noexcept { return ref_->index; }
-void Function::callInPlace(Val* slots) const { detail::invoke(ref_, slots); }
+void Function::callInPlace(Val* slots) const
+{
+    // Compiled code with no stop in invoke on the way.
+    if (!ref_->host && detail::nativeCode())
+        detail::jitInvoke(ref_, slots);
+    else
+        detail::invoke(ref_, slots);
+}
 void Function::call(const Val* args, Val* results) const
 {
     const std::size_t np = ref_->type->params.size(), nr = ref_->type->results.size();

@@ -2020,7 +2020,7 @@ void jitInvoke(FuncRef* f, Val* slots)
     void* const limitBefore = ts.stackLimit;
     if (outer) {
         // What native frames may use of this thread's stack; the rest is for the functions of the host and the runtime.
-        char* limit = WASM_STACK_HERE() - config().maxStack;
+        char* limit = WASM_STACK_HERE() - gConfig.maxStack;
         if (!ts.stackLowKnown) {
             ts.stackLow = static_cast<char*>(stackLowest());
             ts.stackLowKnown = true;
