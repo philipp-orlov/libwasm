@@ -4,7 +4,7 @@ project(libwasm VERSION 0.1.0 LANGUAGES CXX)
 
 option(WASM_BUILD_TESTS "Build the test suites" ON)
 option(WASM_BUILD_TOOLS "Build the wasm command line tool" ON)
-option(WASM_ENABLE_JIT "Compile the native code generators (arm64); OFF builds the interpreter only" ON)
+option(WASM_ENABLE_JIT "Compile the native code generators (arm64, x86-64); OFF builds the interpreter only" ON)
 option(WASM_ENABLE_ASAN "Build with address+undefined sanitizers" OFF)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -45,6 +45,7 @@ set(WASM_SOURCES
     src/runtime.cpp
     src/platform.cpp
     src/arm64/codegen.cpp
+    src/x64/codegen.cpp
     src/api.cpp
 )
 

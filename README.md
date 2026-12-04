@@ -35,11 +35,12 @@ memory in a module.
 | Machine | Code |
 | --- | --- |
 | arm64 (Linux, macOS, Windows) | native code |
+| x86-64 (Linux, macOS) with SSE4.1 and POPCNT | native code |
 | any other | the interpreter |
 
 1. `Module::compile` decodes and validates the whole module. It compiles no function.
 2. Each function has a 12-byte stub. The first call compiles the function and patches the stub into a branch.
-3. The compiler makes an SSA graph from the function, cleans it, selects arm64 instructions, and gives registers
+3. The compiler makes an SSA graph from the function, cleans it, selects arm64 or x86-64 instructions, and gives registers
    by linear scan.
 4. A memory reserves 8 GiB of address space. An access past the end faults, and the fault handler makes the trap.
    The code has no bounds check. `Config::Bounds::Explicit` compares each access with the size instead.
@@ -53,17 +54,14 @@ Call it before the first `Module::compile`.
 
 The parts that depend on the system are in `src/platform.cpp`: the code region (two mappings of one memory object,
 one to write and one to run), the cache flush, the lowest stack address, and the fault handler (signals on Linux and
-macOS, a vectored exception handler on Windows). The Linux arm64 build is the tested one. The macOS and Windows
-branches are written and not yet run.
+macOS, a vectored exception handler on Windows). The Linux arm64 and Linux x86-64 builds are the tested ones. The
+macOS and Windows branches are written and not yet run.
 
-A code generator for x86-64 is not there: x86-64 runs the interpreter. To add one:
-
-1. Write `src/x64/asm.hpp` and `src/x64/codegen.cpp` with the functions that `src/runtime.hpp` declares as `jit*`.
-2. Fill the x86-64 branch of the fault handler's context code in `src/platform.cpp`.
-3. Return "x86-64" from `backendName()`.
-
-The graph (`src/ir.hpp`, `src/graph.cpp`) and the register allocator (`src/regalloc.hpp`) do not depend on the
-machine.
+The code generators are `src/arm64/` and `src/x64/`; each has the functions that `src/runtime.hpp` declares as `jit*`.
+The x86-64 one calls the runtime's C++ functions with the System V convention, so Windows x64 runs the interpreter.
+Between WebAssembly functions both use a convention of their own (x86-64: arguments in rdi, rsi, r8-r10 and
+xmm0-xmm7; r14 the instance, r15 the base of memory). The graph (`src/ir.hpp`, `src/build.cpp`) and the register
+allocator (`src/regalloc.hpp`) do not depend on the machine.
 
 ## Build and test
 
@@ -80,8 +78,15 @@ converts them (it needs node):
 tests/spec/run.sh TESTSUITE_DIR build/spec_runner [--interpreter|--explicit|--eager]
 ```
 
-Result on Linux arm64, December 2026: 33,777 commands pass in each mode and 19 fail. The 19 use features from the
+Result on Linux arm64 and on Linux x86-64, December 2026: 33,777 commands pass in each mode and 19 fail. The 19 use features from the
 "Not there" list (binary forms of multiple memories, 64-bit memories, typed references and `v128`).
+
+`tests/fuzz/wasmfuzz.js` makes random valid modules and runs each export natively, with explicit bounds and in the
+interpreter; the three must give the same result or the same trap (it needs node):
+
+```sh
+node tests/fuzz/wasmfuzz.js build/wasm 200 SEED [OUTDIR]   # a module that disagrees stays in OUTDIR
+```
 
 `WASM_DUMP_CODE=PREFIX` writes the machine code of each compiled function to `PREFIX.<index>.<offset>.bin`.
 

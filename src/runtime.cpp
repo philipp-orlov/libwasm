@@ -363,8 +363,7 @@ void invoke(FuncRef* f, Val* slots)
     // keeps it). The lowest address of the stack is asked for once a thread: glibc's question is a system call.
     void* limit = ts.stackLimit;
     if (!limit) {
-        char here;
-        char* l = &here - config().maxStack;
+        char* l = WASM_STACK_HERE() - config().maxStack;
         if (!ts.stackLowKnown) {
             ts.stackLow = static_cast<char*>(stackLowest());
             ts.stackLowKnown = true;

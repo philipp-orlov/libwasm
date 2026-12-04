@@ -1925,7 +1925,7 @@ void jitInvoke(FuncRef* f, Val* slots)
 }  // namespace detail
 }  // namespace wasm
 
-#else  // no code generator for this machine
+#elif !(defined(__x86_64__) && WASM_ENABLE_JIT && !defined(_WIN32))  // no code generator for this machine (x64/codegen.cpp has x86-64's)
 
 #include <cstdlib>
 

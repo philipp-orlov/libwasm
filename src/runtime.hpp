@@ -108,6 +108,14 @@ struct ThreadState
     bool stackLowKnown = false;
     ~ThreadState();
 };
+/// An address in the calling function's frame on the machine stack. (Not the address of a local: under AddressSanitizer
+/// a local may live in a frame the sanitizer keeps on the heap.)
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#define WASM_STACK_HERE() (static_cast<char*>(_AddressOfReturnAddress()))
+#else
+#define WASM_STACK_HERE() (static_cast<char*>(__builtin_frame_address(0)))
+#endif
 /// This thread's state. (A pointer with no constructor, so that the way to it has no guard.)
 extern thread_local ThreadState* tThreadState;
 ThreadState& threadStateSlow() noexcept;
@@ -190,6 +198,13 @@ void* rtTableGet(InstanceData* inst, std::uint32_t table, std::uint32_t index);
 void rtTableSet(InstanceData* inst, std::uint32_t table, std::uint32_t index, void* value);
 
 // ---- the compiled code of a module ----
+/// The bytes of a function's stub: arm64 three instructions; x86-64 a mov and a jmp, 16 so that the jmp that replaces
+/// them is one aligned store.
+#if defined(__x86_64__) || defined(_M_X64)
+inline constexpr std::size_t kStubBytes = 16;
+#else
+inline constexpr std::size_t kStubBytes = 12;
+#endif
 struct CodeData
 {
     std::mutex lock;
@@ -201,7 +216,7 @@ struct CodeData
     std::vector<void*> entries;  ///< the code of each defined function, once compiled
     void* lazyCommon = nullptr;
     ~CodeData();
-    void* stub(std::uint32_t definedIndex) const noexcept { return region.rx + std::size_t(definedIndex) * 12; }
+    void* stub(std::uint32_t definedIndex) const noexcept { return region.rx + std::size_t(definedIndex) * kStubBytes; }
 };
 
 /// Whether this process runs native code, and whether memories are guarded (engine.cpp).

@@ -99,7 +99,14 @@ void configure(const Config& c)
         throw std::logic_error("wasm::configure after a module was compiled");
     detail::gConfig = c;
 }
-const char* backendName() noexcept { return detail::nativeCode() ? "arm64" : "interpreter"; }
+const char* backendName() noexcept
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    return detail::nativeCode() ? "x86-64" : "interpreter";
+#else
+    return detail::nativeCode() ? "arm64" : "interpreter";
+#endif
+}
 
 // ----------------------------------------------------------------- module ---
 

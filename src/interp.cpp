@@ -526,8 +526,7 @@ void interpCall(InstanceData* inst, std::uint32_t definedIndex, Val* frame)
     }
     ThreadState& ts = threadState();
     // Room for this frame and the arguments of a call it makes; and for the C++ frames of the interpreter itself.
-    char here;
-    if (frame + f->frameSize + 1024 > ts.interpStack + ts.interpStackSize || static_cast<void*>(&here) < ts.stackLimit)
+    if (frame + f->frameSize + 1024 > ts.interpStack + ts.interpStackSize || static_cast<void*>(WASM_STACK_HERE()) < ts.stackLimit)
         trap(Trap::StackExhausted);
     run(inst, f, frame);
 }
