@@ -104,6 +104,8 @@ struct ThreadState
     std::size_t interpTop = 0;
     void* stackLimit = nullptr;  ///< the lowest address native frames may reach
     bool inNative = false;       ///< compiled code is running: a trap unwinds to the activation, with no C++ exception
+    char* stackLow = nullptr;    ///< the lowest address of this thread's stack, asked for once
+    bool stackLowKnown = false;
     ~ThreadState();
 };
 ThreadState& threadState() noexcept;

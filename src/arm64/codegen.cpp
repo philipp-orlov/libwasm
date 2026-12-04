@@ -15,7 +15,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <functional>
 #include <unordered_map>
 
@@ -148,6 +151,25 @@ void lower(Graph& g)
             if (commutes && (g.nodes[n.a].op == OpConstI32 || g.nodes[n.a].op == OpConstI64) &&
                 g.nodes[n.b].op != OpConstI32 && g.nodes[n.b].op != OpConstI64)
                 std::swap(n.a, n.b);
+            // A second operand that is a value shifted left by a constant, with no other use, is shifted by this
+            // instruction (add, sub, and, or, xor).
+            if (!cmp && (rel <= 1 || (rel >= 7 && rel <= 9))) {
+                const std::uint16_t shl = std::uint16_t(base + 10);
+                const auto shifted = [&](std::uint32_t v) {
+                    const Node& s = g.nodes[v];
+                    return s.op == shl && (s.flags & kImm) && g.uses[v] == 1 && (s.imm & (wide ? 63 : 31)) != 0;
+                };
+                if (!shifted(n.b) && rel != 1 && shifted(n.a))
+                    std::swap(n.a, n.b);
+                if (shifted(n.b)) {
+                    Node& s = g.nodes[n.b];
+                    n.imm = s.imm & (wide ? 63 : 31);
+                    n.b = s.a;
+                    n.flags |= kShifted;
+                    s.flags |= kDead;
+                    continue;
+                }
+            }
             const Node& kb = g.nodes[n.b];
             if (kb.op != OpConstI32 && kb.op != OpConstI64)
                 continue;
@@ -244,7 +266,10 @@ struct Emitter
     bool far = false;  ///< conditional branches may be out of their range: each goes around a plain branch
     std::uint32_t outSlots = 0;
     bool calls = false;
-    std::uint32_t frameSize = 0, slotBase = 0, csBase = 0, savedInst = 0;
+    // The frame, from the stack pointer up: outgoing arguments, the saved x29 and x30, the instance (when a call may
+    // leave it), the saved registers, the slots.
+    std::uint32_t frameSize = 0, slotBase = 0, csBase = 0, savedInst = 0, linkBase = 0;
+    bool crossCalls = false;
     std::vector<int> savedGp, savedFp;
 
     Emitter(Graph& graph, const Allocation& allocation, const ModuleData& module, CodeData& codeData)
@@ -330,7 +355,7 @@ struct Emitter
         if (loc >= kLocOut)
             return std::uint32_t(loc - kLocOut) * 8;
         if (loc >= kLocIn)
-            return frameSize + 16 + std::uint32_t(loc - kLocIn) * 8;
+            return frameSize + std::uint32_t(loc - kLocIn) * 8;
         return slotOffset(std::uint32_t(loc - kLocSlot));
     }
 
@@ -756,7 +781,7 @@ struct Emitter
                     else
                         as.addImm(wide, rd, ra, mag);
                 } else {
-                    as.addSubReg(wide, rel == 1, false, rd, ra, useGp(n.b, kS1));
+                    as.addSubReg(wide, rel == 1, false, rd, ra, useGp(n.b, kS1), 0, (n.flags & kShifted) ? unsigned(n.imm) : 0);
                 }
                 break;
             }
@@ -794,7 +819,7 @@ struct Emitter
                     logicalImm(wide ? n.imm : std::uint32_t(n.imm), bits, enc);
                     as.logicImm(wide, opc, rd, ra, enc);
                 } else {
-                    as.logicReg(wide, opc, rd, ra, useGp(n.b, kS1));
+                    as.logicReg(wide, opc, rd, ra, useGp(n.b, kS1), false, (n.flags & kShifted) ? unsigned(n.imm) : 0);
                 }
                 break;
             }
@@ -1301,6 +1326,8 @@ struct Emitter
                 calls = true;
                 if (n.op != OpCall && n.op != OpCallIndirect)
                     continue;
+                if (n.op == OpCallIndirect || std::uint32_t(n.imm) < m.numImportedFuncs)
+                    crossCalls = true;
                 const FuncType& t = m.types[n.op == OpCallIndirect ? std::uint32_t(n.imm) : m.funcTypes[std::uint32_t(n.imm)]];
                 outSlots = std::max(outSlots, std::max(assignLocs(t.params, locs), assignLocs(t.results, locs)));
             }
@@ -1311,8 +1338,9 @@ struct Emitter
         for (int r = 8; r <= 15; ++r)
             if (al.fpUsed >> r & 1)
                 savedFp.push_back(r);
-        savedInst = outSlots * 8;
-        csBase = savedInst + 8;
+        linkBase = outSlots * 8;
+        savedInst = linkBase + 16;
+        csBase = savedInst + (crossCalls ? 8 : 0);
         slotBase = csBase + 8 * std::uint32_t(savedGp.size() + savedFp.size());
         const std::uint64_t size = (std::uint64_t(slotBase) + 8 * std::uint64_t(al.numSlots) + 15) & ~std::uint64_t(15);
         if (size >= (1u << 24))
@@ -1323,41 +1351,83 @@ struct Emitter
     void calleeSaved(bool load)
     {
         std::uint32_t at = csBase;
-        for (int r : savedGp) {
-            frameGp(load, r, at);
-            at += 8;
+        for (std::size_t i = 0; i < savedGp.size(); at += 8, ++i) {
+            if (i + 1 < savedGp.size() && at <= 496) {
+                if (load)
+                    as.ldp(savedGp[i], savedGp[i + 1], SP, std::int32_t(at));
+                else
+                    as.stp(savedGp[i], savedGp[i + 1], SP, std::int32_t(at));
+                at += 8;
+                ++i;
+            } else {
+                frameGp(load, savedGp[i], at);
+            }
         }
-        for (int r : savedFp) {
-            frameFp(load, r, at);
-            at += 8;
+        for (std::size_t i = 0; i < savedFp.size(); at += 8, ++i) {
+            if (i + 1 < savedFp.size() && at <= 496) {
+                if (load)
+                    as.fldp(savedFp[i], savedFp[i + 1], SP, std::int32_t(at));
+                else
+                    as.fstp(savedFp[i], savedFp[i + 1], SP, std::int32_t(at));
+                at += 8;
+                ++i;
+            } else {
+                frameFp(load, savedFp[i], at);
+            }
         }
     }
 
     void leave()
     {
         calleeSaved(true);
-        as.movSp(SP, FP);
-        as.ldpPost(FP, LR, SP, 16);
+        if (linkBase == 0 && frameSize <= 504) {
+            as.ldpPost(FP, LR, SP, std::int32_t(frameSize));
+        } else {
+            if (linkBase <= 504) {
+                as.ldp(FP, LR, SP, std::int32_t(linkBase));
+            } else {
+                as.ldr(true, FP, SP, linkBase);
+                as.ldr(true, LR, SP, linkBase + 8);
+            }
+            as.addImm(true, SP, SP, frameSize);
+        }
         as.ret();
     }
 
     void function()
     {
         layoutFrame();
-        as.stpPre(FP, LR, SP, -16);
-        as.movSp(FP, SP);
-        if (calls || frameSize > 1024) {
-            // The frame must end above the limit of the stack.
+        const bool check = calls || frameSize > 1024;
+        const auto link = [&] {
+            if (linkBase <= 504) {
+                as.stp(FP, LR, SP, std::int32_t(linkBase));
+            } else {
+                as.str(true, FP, SP, linkBase);
+                as.str(true, LR, SP, linkBase + 8);
+            }
+            as.addImm(true, FP, SP, linkBase);
+        };
+        if (frameSize <= 4096) {
+            // A small frame: made first, then compared with the limit of the stack (there is room below the limit).
+            if (linkBase == 0 && frameSize <= 504) {
+                as.stpPre(FP, LR, SP, -std::int32_t(frameSize));
+                as.movSp(FP, SP);
+            } else {
+                as.subImm(true, SP, SP, frameSize);
+                link();
+            }
+            if (check) {
+                as.ldr(true, kS0, kInst, kInstStackLimit);
+                as.addSubExt(true, true, ZR, SP, kS0);
+                jmp(LO, trap(Trap::StackExhausted));
+            }
+        } else {
             as.ldr(true, kS0, kInst, kInstStackLimit);
-            if (frameSize)
-                as.subImm(true, kS1, SP, frameSize);
-            else
-                as.movSp(kS1, SP);
+            as.subImm(true, kS1, SP, frameSize);
             as.cmp(true, kS1, kS0);
             jmp(LO, trap(Trap::StackExhausted));
             as.movSp(SP, kS1);
-        } else if (frameSize) {
-            as.subImm(true, SP, SP, frameSize);
+            link();
         }
         calleeSaved(false);
         {
@@ -1383,14 +1453,43 @@ struct Emitter
             if (n && n->op == OpJump && !b.isLoopHeader && !movesNeeded(id, std::uint32_t(n->imm)))
                 trivial[id] = 1;
         }
-        for (std::size_t li = 0; li < g.layout.size(); ++li) {
-            const std::uint32_t id = g.layout[li];
+        // The order the code is written in: the layout, but a block that only carries values back to the header of
+        // its loop goes right before the header and falls into it. The branch at the bottom of the loop is then the
+        // only one an iteration takes.
+        std::vector<std::uint32_t> order;
+        {
+            std::vector<std::uint32_t> layoutOf(g.blocks.size(), 0);
+            for (std::size_t li = 0; li < g.layout.size(); ++li)
+                layoutOf[g.layout[li]] = std::uint32_t(li);
+            std::vector<std::vector<std::uint32_t>> before(g.blocks.size());
+            std::vector<std::uint8_t> moved(g.blocks.size(), 0);
+            for (std::size_t li = 1; li < g.layout.size(); ++li) {
+                const std::uint32_t id = g.layout[li];
+                const Node* n = firstNode(g.blocks[id]);
+                if (trivial[id] || !n || n->op != OpJump)
+                    continue;
+                const std::uint32_t header = std::uint32_t(n->imm);
+                if (g.blocks[header].isLoopHeader && layoutOf[header] < li && layoutOf[header] > 0) {
+                    before[header].push_back(id);
+                    moved[id] = 1;
+                }
+            }
+            for (std::uint32_t id : g.layout) {
+                if (moved[id])
+                    continue;
+                for (std::uint32_t carrier : before[id])
+                    order.push_back(carrier);
+                order.push_back(id);
+            }
+        }
+        for (std::size_t li = 0; li < order.size(); ++li) {
+            const std::uint32_t id = order[li];
             if (trivial[id])
                 continue;
             std::uint32_t next = ~std::uint32_t(0);
-            for (std::size_t k = li + 1; k < g.layout.size(); ++k)
-                if (!trivial[g.layout[k]]) {
-                    next = g.layout[k];
+            for (std::size_t k = li + 1; k < order.size(); ++k)
+                if (!trivial[order[k]]) {
+                    next = order[k];
                     break;
                 }
             as.bind(labels[id]);
@@ -1403,6 +1502,11 @@ struct Emitter
             }
         }
         if (epilogueUsed) {
+            // A return that is the last thing in the code falls into the epilogue.
+            if (!epilogue.uses.empty() && epilogue.uses.back() + 1 == as.here() && as.code.back() == 0x14000000u) {
+                epilogue.uses.pop_back();
+                as.code.pop_back();
+            }
             as.bind(epilogue);
             leave();
         }
@@ -1704,6 +1808,38 @@ void jitCompile(const ModuleData& m, std::uint32_t index)
         for (std::uint32_t i = first.first; i < first.end; ++i)
             if (g.nodes[i].op == OpParam && !locs[std::size_t(g.nodes[i].imm)].stack)
                 al.hint[i] = std::int32_t(locs[std::size_t(g.nodes[i].imm)].index);
+        // A value that a call or a return takes in a register wishes for that register; so do the inputs of a phi
+        // that does.
+        const auto wish = [&](std::uint32_t v, const ArgLoc& l) {
+            if (l.stack || al.hint[v] >= 0)
+                return;
+            al.hint[v] = std::int32_t(l.index);
+            const Node& n = g.nodes[v];
+            if (n.op == OpPhi)
+                for (std::uint32_t k = 0; k < n.d; ++k)
+                    if (al.hint[g.extra[n.aux + k]] < 0)
+                        al.hint[g.extra[n.aux + k]] = std::int32_t(l.index);
+        };
+        for (std::uint32_t id : g.layout) {
+            const Block& b = g.blocks[id];
+            for (std::uint32_t i = b.first; i < b.end; ++i) {
+                const Node& n = g.nodes[i];
+                if (n.flags & kDead)
+                    continue;
+                if (n.op == OpReturn) {
+                    assignLocs(g.sig->results, locs);
+                } else if (n.op == OpCall || n.op == OpCallIndirect) {
+                    const FuncType& t = m.types[n.op == OpCallIndirect ? std::uint32_t(n.imm) : m.funcTypes[std::uint32_t(n.imm)]];
+                    assignLocs(t.params, locs);
+                    if (!t.results.empty() && al.hint[i] < 0)
+                        al.hint[i] = 0;
+                } else {
+                    continue;
+                }
+                for (std::uint32_t k = 0; k < n.d && k < locs.size(); ++k)
+                    wish(g.extra[n.aux + k], locs[k]);
+            }
+        }
     }
     AllocConfig config;
     config.gpCallerSaved = kGpCallerSaved;
@@ -1723,6 +1859,16 @@ void jitCompile(const ModuleData& m, std::uint32_t index)
         void* entry = place(code.region, code.used, e.as);
         if (!entry)
             return;
+        if (const char* dump = std::getenv("WASM_DUMP_CODE")) {
+            // For a person who reads the code: FILE.<function index>.<offset in the region>.bin, to disassemble.
+            char at[32];
+            std::snprintf(at, sizeof at, ".%zx.bin", std::size_t(static_cast<std::uint8_t*>(entry) - code.region.rx));
+            const std::string path = std::string(dump) + "." + std::to_string(g.funcIndex) + at;
+            if (std::FILE* f = std::fopen(path.c_str(), "wb")) {
+                std::fwrite(e.as.code.data(), 4, e.as.code.size(), f);
+                std::fclose(f);
+            }
+        }
         // The stub is now a branch to the code.
         std::uint8_t* stub = static_cast<std::uint8_t*>(code.stub(index));
         const std::intptr_t delta = (static_cast<std::uint8_t*>(entry) - stub) / 4;
@@ -1747,8 +1893,12 @@ void jitInvoke(FuncRef* f, Val* slots)
         // What native frames may use of this thread's stack; the rest is for the functions of the host and the runtime.
         char here;
         char* limit = &here - config().maxStack;
-        if (char* lowest = static_cast<char*>(stackLowest()))
-            limit = std::max(limit, lowest + 131072);
+        if (!ts.stackLowKnown) {
+            ts.stackLow = static_cast<char*>(stackLowest());
+            ts.stackLowKnown = true;
+        }
+        if (ts.stackLow)
+            limit = std::max(limit, ts.stackLow + 131072);
         ts.stackLimit = limit;
     }
     f->instance->stackLimit = ts.stackLimit;

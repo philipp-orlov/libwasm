@@ -236,9 +236,10 @@ public:
     void cmnImm(bool is64, int rn, std::uint32_t imm12) { addSubImm(is64, false, true, ZR, rn, imm12); }
 
     // opc: 0 and, 1 orr, 2 eor, 3 ands
-    void logicReg(bool is64, unsigned opc, int rd, int rn, int rm, bool invert = false)
+    void logicReg(bool is64, unsigned opc, int rd, int rn, int rm, bool invert = false, unsigned lsl = 0)
     {
-        word(0x0A000000u | sf(is64) | opc << 29 | unsigned(invert) << 21 | unsigned(rm) << 16 | unsigned(rn) << 5 | unsigned(rd));
+        word(0x0A000000u | sf(is64) | opc << 29 | unsigned(invert) << 21 | unsigned(rm) << 16 | lsl << 10 | unsigned(rn) << 5 |
+             unsigned(rd));
     }
     void logicImm(bool is64, unsigned opc, int rd, int rn, std::uint32_t encoding)
     {

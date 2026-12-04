@@ -332,6 +332,8 @@ public:
     /// handle keeps the function's instance alive; the bare value does not.
     void* ref() const noexcept { return ref_; }
     static std::shared_ptr<Function> fromRef(void* ref);
+    /// Its index in the function index space of its instance; 0 for a host function.
+    std::uint32_t index() const noexcept;
 
 private:
     Function();

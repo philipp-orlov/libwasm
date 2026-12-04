@@ -277,6 +277,7 @@ std::shared_ptr<Function> Function::create(const FuncType& type, HostFunction fn
     return Access::function(&host->hostRef);
 }
 const FuncType& Function::type() const noexcept { return *ref_->type; }
+std::uint32_t Function::index() const noexcept { return ref_->index; }
 void Function::callInPlace(Val* slots) const { detail::invoke(ref_, slots); }
 void Function::call(const Val* args, Val* results) const
 {

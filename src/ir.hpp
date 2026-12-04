@@ -79,6 +79,7 @@ enum NodeFlags : std::uint8_t
     kFused = 8,     ///< a branch or select that does the comparison itself
     kDead = 16,
     kAbsolute = 32, ///< a load or store with no address operand: `imm` is the whole address
+    kShifted = 64,  ///< the second operand is shifted left by `imm` (set by a back end's lowering)
 };
 
 struct Node
