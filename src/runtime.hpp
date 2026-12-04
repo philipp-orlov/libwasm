@@ -108,7 +108,14 @@ struct ThreadState
     bool stackLowKnown = false;
     ~ThreadState();
 };
-ThreadState& threadState() noexcept;
+/// This thread's state. (A pointer with no constructor, so that the way to it has no guard.)
+extern thread_local ThreadState* tThreadState;
+ThreadState& threadStateSlow() noexcept;
+inline ThreadState& threadState() noexcept
+{
+    ThreadState* const state = tThreadState;
+    return state ? *state : threadStateSlow();
+}
 
 /// The part of an instance that native code reads, at these offsets (arm64/codegen.cpp).
 struct InstanceHead
@@ -198,7 +205,10 @@ struct CodeData
 };
 
 /// Whether this process runs native code, and whether memories are guarded (engine.cpp).
-bool nativeCode() noexcept;
+/// 0 until the first question, then 1 (native code) or -1.
+extern int gNativeCode;
+bool nativeCodeSlow() noexcept;
+inline bool nativeCode() noexcept { return gNativeCode ? gNativeCode > 0 : nativeCodeSlow(); }
 bool guardedMemory() noexcept;
 
 // ---- the native back end (arm64/codegen.cpp; stubs that say "not here" on other machines) ----

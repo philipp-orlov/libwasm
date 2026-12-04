@@ -5,7 +5,6 @@ project(libwasm VERSION 0.1.0 LANGUAGES CXX)
 option(WASM_BUILD_TESTS "Build the test suites" ON)
 option(WASM_BUILD_TOOLS "Build the wasm command line tool" ON)
 option(WASM_ENABLE_JIT "Compile the native code generators (arm64); OFF builds the interpreter only" ON)
-option(WASM_WITH_SCRIPT "Build the JavaScript API (the WebAssembly object) for libscript" OFF)
 option(WASM_ENABLE_ASAN "Build with address+undefined sanitizers" OFF)
 
 set(CMAKE_CXX_STANDARD 17)

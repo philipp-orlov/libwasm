@@ -20,12 +20,14 @@ Config gConfig;
 bool gFrozen = false;
 }  // namespace
 
-bool nativeCode() noexcept
+int gNativeCode = 0;
+bool nativeCodeSlow() noexcept
 {
     static const bool on = [] {
         gFrozen = true;
         return gConfig.backend != Config::Backend::Interpreter && jitAvailable();
     }();
+    gNativeCode = on ? 1 : -1;
     return on;
 }
 

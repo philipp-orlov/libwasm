@@ -1,0 +1,92 @@
+# libwasm
+
+A WebAssembly engine to embed in a C++ program. It decodes and validates a binary module, compiles each function to
+machine code at its first call, and runs it. It depends on [libcore](deps/libcore) only. The `WebAssembly` object
+of JavaScript is not here: [pechka](../pechka) builds it on this library and libscript.
+
+```cpp
+#include "wasm/wasm.hpp"
+
+std::shared_ptr<wasm::Module> module = wasm::Module::compile(bytes.data(), bytes.size());
+
+// An import: a C++ function. Arguments and results are in the same slots.
+auto log = wasm::Function::create({{wasm::ValType::I32}, {}}, [](wasm::Val* slots) {
+    std::printf("%d\n", slots[0].i32);
+});
+auto instance = wasm::Instance::create(module, {wasm::Extern(log)});
+
+wasm::Val slots[2] = {wasm::Val::fromI32(30), wasm::Val::fromI32(12)};
+instance->exportedFunction("add")->callInPlace(slots);   // slots[0] is the result
+```
+
+A trap, a module that does not validate and an import that does not fit throw `wasm::Error` (`kind()`, `trap()`).
+What a host function throws passes through the WebAssembly frames to the caller.
+
+## What it runs
+
+WebAssembly 2.0 without vectors: the first version and the sign extension, saturating conversion, multiple value,
+bulk memory and reference type proposals.
+
+Not there: SIMD (`v128`), threads, exceptions, tail calls, garbage-collected types, 64-bit memories, more than one
+memory in a module.
+
+## How it runs code
+
+| Machine | Code |
+| --- | --- |
+| arm64 (Linux, macOS, Windows) | native code |
+| any other | the interpreter |
+
+1. `Module::compile` decodes and validates the whole module. It compiles no function.
+2. Each function has a 12-byte stub. The first call compiles the function and patches the stub into a branch.
+3. The compiler makes an SSA graph from the function, cleans it, selects arm64 instructions, and gives registers
+   by linear scan.
+4. A memory reserves 8 GiB of address space. An access past the end faults, and the fault handler makes the trap.
+   The code has no bounds check. `Config::Bounds::Explicit` compares each access with the size instead.
+5. A call between functions of one instance is a direct branch. A call from JavaScript or C++ enters through one
+   thunk for each function type.
+
+`wasm::configure` selects the back end, the bounds mode, eager compilation, the stack limit and the memory limit.
+Call it before the first `Module::compile`.
+
+### Other machines and systems
+
+The parts that depend on the system are in `src/platform.cpp`: the code region (two mappings of one memory object,
+one to write and one to run), the cache flush, the lowest stack address, and the fault handler (signals on Linux and
+macOS, a vectored exception handler on Windows). The Linux arm64 build is the tested one. The macOS and Windows
+branches are written and not yet run.
+
+A code generator for x86-64 is not there: x86-64 runs the interpreter. To add one:
+
+1. Write `src/x64/asm.hpp` and `src/x64/codegen.cpp` with the functions that `src/runtime.hpp` declares as `jit*`.
+2. Fill the x86-64 branch of the fault handler's context code in `src/platform.cpp`.
+3. Return "x86-64" from `backendName()`.
+
+The graph (`src/ir.hpp`, `src/graph.cpp`) and the register allocator (`src/regalloc.hpp`) do not depend on the
+machine.
+
+## Build and test
+
+```sh
+git submodule update --init
+cmake -S . -B build -G Ninja && ninja -C build
+build/wasm invoke module.wasm name 1 2          # --interpreter, --explicit, --eager go before the command
+```
+
+The tests are the scripts of the specification (https://github.com/WebAssembly/testsuite). `tests/spec/wast2json.js`
+converts them (it needs node):
+
+```sh
+tests/spec/run.sh TESTSUITE_DIR build/spec_runner [--interpreter|--explicit|--eager]
+```
+
+Result on Linux arm64, December 2026: 33,777 commands pass in each mode and 19 fail. The 19 use features from the
+"Not there" list (binary forms of multiple memories, 64-bit memories, typed references and `v128`).
+
+`WASM_DUMP_CODE=PREFIX` writes the machine code of each compiled function to `PREFIX.<index>.<offset>.bin`.
+
+## Known limits
+
+- A cycle of instances that import each other's functions is not freed.
+- One thread runs the code of an instance at a time. A `Module` can go to more than one thread.
+- The code of one module is at most 120 MiB.

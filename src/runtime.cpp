@@ -29,9 +29,11 @@ ThreadState::~ThreadState()
     delete[] interpStack;
 }
 
-ThreadState& threadState() noexcept
+thread_local ThreadState* tThreadState = nullptr;
+ThreadState& threadStateSlow() noexcept
 {
     static thread_local ThreadState state;
+    tThreadState = &state;
     return state;
 }
 
