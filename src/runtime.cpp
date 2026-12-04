@@ -54,7 +54,11 @@ MemoryData::MemoryData(const MemoryType& type)
     // The address never changes, so the address space of the largest size is taken now. With guarded memory that is
     // every address an access can form.
     std::size_t want = guardedMemory() ? kGuardReservation : std::max<std::size_t>(std::size_t(maxPages) * kPageSize, kPageSize);
-    for (;;) {
+    if (guardedMemory()) {
+        base = static_cast<std::uint8_t*>(guardRegionTake(want));
+        reserved = base ? want : 0;
+    }
+    while (!base) {
         try {
             const sys::VmRegion region = sys::vmReserve(want);
             base = static_cast<std::uint8_t*>(region.base);
@@ -89,7 +93,8 @@ MemoryData::~MemoryData()
 {
     if (base) {
         faultRangeRemove(false, base);
-        sys::vmUnmap(base, reserved);
+        if (!guardedMemory() || !guardRegionKeep(base, reserved, size))
+            sys::vmUnmap(base, reserved);
     }
 }
 

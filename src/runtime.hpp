@@ -189,21 +189,29 @@ void callHost(FuncRef* f, Val* slots);
 /// The value of a constant expression of `inst`'s module.
 Val evalConst(InstanceData& inst, const ConstExpr& e);
 
+/// The convention of the C++ functions that compiled x86-64 code calls: System V's, on Windows too (its registers are
+/// the ones the code generator gives up at a call).
+#if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+#define WASM_JIT_ABI __attribute__((sysv_abi))
+#else
+#define WASM_JIT_ABI
+#endif
+
 // ---- what the instructions do beyond a few machine instructions; both back ends call these ----
-std::int32_t rtMemoryGrow(InstanceData* inst, std::uint32_t delta);
-void rtMemoryInit(InstanceData* inst, std::uint32_t segment, std::uint32_t dst, std::uint32_t src, std::uint32_t n);
-void rtMemoryCopy(InstanceData* inst, std::uint32_t dst, std::uint32_t src, std::uint32_t n);
-void rtMemoryFill(InstanceData* inst, std::uint32_t dst, std::uint32_t value, std::uint32_t n);
-void rtDataDrop(InstanceData* inst, std::uint32_t segment);
-void rtTableInit(InstanceData* inst, std::uint32_t segment, std::uint32_t table, std::uint32_t dst, std::uint32_t src,
-                 std::uint32_t n);
-void rtElemDrop(InstanceData* inst, std::uint32_t segment);
-void rtTableCopy(InstanceData* inst, std::uint32_t dstTable, std::uint32_t srcTable, std::uint32_t dst, std::uint32_t src,
-                 std::uint32_t n);
-std::int32_t rtTableGrow(InstanceData* inst, std::uint32_t table, void* init, std::uint32_t delta);
-void rtTableFill(InstanceData* inst, std::uint32_t table, std::uint32_t index, void* value, std::uint32_t n);
-void* rtTableGet(InstanceData* inst, std::uint32_t table, std::uint32_t index);
-void rtTableSet(InstanceData* inst, std::uint32_t table, std::uint32_t index, void* value);
+WASM_JIT_ABI std::int32_t rtMemoryGrow(InstanceData* inst, std::uint32_t delta);
+WASM_JIT_ABI void rtMemoryInit(InstanceData* inst, std::uint32_t segment, std::uint32_t dst, std::uint32_t src, std::uint32_t n);
+WASM_JIT_ABI void rtMemoryCopy(InstanceData* inst, std::uint32_t dst, std::uint32_t src, std::uint32_t n);
+WASM_JIT_ABI void rtMemoryFill(InstanceData* inst, std::uint32_t dst, std::uint32_t value, std::uint32_t n);
+WASM_JIT_ABI void rtDataDrop(InstanceData* inst, std::uint32_t segment);
+WASM_JIT_ABI void rtTableInit(InstanceData* inst, std::uint32_t segment, std::uint32_t table, std::uint32_t dst,
+                              std::uint32_t src, std::uint32_t n);
+WASM_JIT_ABI void rtElemDrop(InstanceData* inst, std::uint32_t segment);
+WASM_JIT_ABI void rtTableCopy(InstanceData* inst, std::uint32_t dstTable, std::uint32_t srcTable, std::uint32_t dst,
+                              std::uint32_t src, std::uint32_t n);
+WASM_JIT_ABI std::int32_t rtTableGrow(InstanceData* inst, std::uint32_t table, void* init, std::uint32_t delta);
+WASM_JIT_ABI void rtTableFill(InstanceData* inst, std::uint32_t table, std::uint32_t index, void* value, std::uint32_t n);
+WASM_JIT_ABI void* rtTableGet(InstanceData* inst, std::uint32_t table, std::uint32_t index);
+WASM_JIT_ABI void rtTableSet(InstanceData* inst, std::uint32_t table, std::uint32_t index, void* value);
 
 // ---- the compiled code of a module ----
 /// The bytes of a function's stub: arm64 three instructions; x86-64 a mov and a jmp, 16 so that the jmp that replaces
@@ -236,7 +244,7 @@ bool nativeCodeSlow() noexcept;
 inline bool nativeCode() noexcept { return gNativeCode ? gNativeCode > 0 : nativeCodeSlow(); }
 bool guardedMemory() noexcept;
 
-// ---- the native back end (arm64/codegen.cpp; stubs that say "not here" on other machines) ----
+// ---- the native back end (arm64/codegen.cpp, x64/codegen.cpp; stubs that say "not here" on other machines) ----
 bool jitAvailable() noexcept;
 /// Makes the module's code region and stubs. False when there is no memory for it.
 bool jitInitModule(const ModuleData& m, CodeData& code);

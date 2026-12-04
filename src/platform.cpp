@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <mutex>
 
 #include "wasm/wasm.hpp"
 
@@ -55,11 +56,41 @@ void* stackLowest() noexcept
 
 // ------------------------------------------------------------------- code ---
 
+#if defined(_WIN32)
+namespace {
+// Regions that were given back, kept for the next region of their size: a section with two views takes about 7 us to
+// make. Their old code stays; nothing branches to it, as a module writes its stubs and places its code anew.
+constexpr std::size_t kKeptCodeBytes = std::size_t(1) << 20;
+struct KeptCode
+{
+    std::mutex lock;
+    std::size_t count = 0;
+    CodeRegion regions[8];
+};
+KeptCode& keptCode()
+{
+    static KeptCode* kept = new KeptCode();  // never destroyed: modules may be freed at exit
+    return *kept;
+}
+}  // namespace
+#endif
+
 bool codeRegionCreate(std::size_t bytes, CodeRegion& out) noexcept
 {
 #if defined(_WIN32)
-    // One section with two views.
-    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE,
+    if (bytes <= kKeptCodeBytes) {
+        KeptCode& k = keptCode();
+        std::lock_guard<std::mutex> hold(k.lock);
+        for (std::size_t i = k.count; i-- > 0;) {
+            if (k.regions[i].bytes == bytes) {
+                out = k.regions[i];
+                k.regions[i] = k.regions[--k.count];
+                return true;
+            }
+        }
+    }
+    // One section with two views. The section only reserves: codeRegionCommit commits as the code fills it.
+    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE,
                                               DWORD(std::uint64_t(bytes) >> 32), DWORD(bytes), nullptr);
     if (!section)
         return false;
@@ -74,6 +105,7 @@ bool codeRegionCreate(std::size_t bytes, CodeRegion& out) noexcept
     out.rw = static_cast<std::uint8_t*>(w);
     out.rx = static_cast<std::uint8_t*>(x);
     out.bytes = bytes;
+    out.committed = 0;
     return true;
 #elif defined(__APPLE__)
     // The second view is a remap of the first.
@@ -93,6 +125,7 @@ bool codeRegionCreate(std::size_t bytes, CodeRegion& out) noexcept
     out.rw = static_cast<std::uint8_t*>(w);
     out.rx = reinterpret_cast<std::uint8_t*>(x);
     out.bytes = bytes;
+    out.committed = bytes;
     return true;
 #else
     // An anonymous file mapped twice.
@@ -105,6 +138,7 @@ bool codeRegionCreate(std::size_t bytes, CodeRegion& out) noexcept
             out.rw = static_cast<std::uint8_t*>(w);
             out.rx = static_cast<std::uint8_t*>(x);
             out.bytes = bytes;
+            out.committed = bytes;
             return true;
         }
         if (w != MAP_FAILED)
@@ -118,6 +152,7 @@ bool codeRegionCreate(std::size_t bytes, CodeRegion& out) noexcept
         return false;
     out.rw = out.rx = static_cast<std::uint8_t*>(both);
     out.bytes = bytes;
+    out.committed = bytes;
     return true;
 #endif
 }
@@ -127,6 +162,15 @@ void codeRegionDestroy(CodeRegion& region) noexcept
     if (!region.rw)
         return;
 #if defined(_WIN32)
+    if (region.bytes <= kKeptCodeBytes) {
+        KeptCode& k = keptCode();
+        std::lock_guard<std::mutex> hold(k.lock);
+        if (k.count < 8) {
+            k.regions[k.count++] = region;
+            region = CodeRegion();
+            return;
+        }
+    }
     UnmapViewOfFile(region.rw);
     UnmapViewOfFile(region.rx);
 #else
@@ -135,6 +179,26 @@ void codeRegionDestroy(CodeRegion& region) noexcept
         munmap(region.rx, region.bytes);
 #endif
     region = CodeRegion();
+}
+
+bool codeRegionCommit(CodeRegion& region, std::size_t end) noexcept
+{
+    if (end <= region.committed)
+        return true;
+    if (end > region.bytes)
+        return false;
+#if defined(_WIN32)
+    // In steps of 64 KiB, through the view that writes; the view that runs sees the same pages.
+    std::size_t to = (end + 65535) & ~std::size_t(65535);
+    if (to > region.bytes)
+        to = region.bytes;
+    if (!VirtualAlloc(region.rw + region.committed, to - region.committed, MEM_COMMIT, PAGE_READWRITE))
+        return false;
+    region.committed = to;
+    return true;
+#else
+    return false;  // committed when made
+#endif
 }
 
 void flushCode(void* rx, std::size_t bytes) noexcept
@@ -150,6 +214,89 @@ void flushCode(void* rx, std::size_t bytes) noexcept
     (void)bytes;
 #endif
 }
+
+// --------------------------------------------------- guarded reservations ---
+
+#if defined(_WIN32)
+namespace {
+// Each reservation keeps one page committed with no access, at the end of the 2 MiB that its first page is in. Windows
+// frees the page table of a 2 MiB range when its last committed page goes, and makes it again at the next commit; with
+// the page there, a commit and a decommit of a small memory take about 1 us in place of 5. An access of the page
+// faults as one of a reserved page does. A memory that grows over it commits it for reading and writing.
+constexpr std::size_t kKeptGuardRegions = 256;
+constexpr std::size_t kTableSpan = std::size_t(2) << 20;
+constexpr std::size_t kSentinelBytes = 4096;
+struct KeptRegions
+{
+    std::mutex lock;
+    std::size_t count = 0;
+    void* base[kKeptGuardRegions];
+    std::size_t bytes[kKeptGuardRegions];
+};
+KeptRegions& keptRegions()
+{
+    static KeptRegions* kept = new KeptRegions();  // never destroyed: memories may be freed at exit
+    return *kept;
+}
+std::uint8_t* sentinelOf(void* base) noexcept
+{
+    return reinterpret_cast<std::uint8_t*>(((std::uintptr_t(base) | (kTableSpan - 1)) + 1) - kSentinelBytes);
+}
+}  // namespace
+
+void* guardRegionTake(std::size_t bytes) noexcept
+{
+    KeptRegions& k = keptRegions();
+    {
+        std::lock_guard<std::mutex> hold(k.lock);
+        for (std::size_t i = k.count; i-- > 0;) {
+            if (k.bytes[i] != bytes)
+                continue;
+            void* const base = k.base[i];
+            --k.count;
+            k.base[i] = k.base[k.count];
+            k.bytes[i] = k.bytes[k.count];
+            return base;
+        }
+    }
+    void* const base = VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_NOACCESS);
+    if (base && bytes > kTableSpan)
+        VirtualAlloc(sentinelOf(base), kSentinelBytes, MEM_COMMIT, PAGE_NOACCESS);  // without it, only slower
+    return base;
+}
+
+bool guardRegionKeep(void* base, std::size_t bytes, std::size_t committed) noexcept
+{
+    KeptRegions& k = keptRegions();
+    {
+        std::lock_guard<std::mutex> hold(k.lock);
+        if (k.count == kKeptGuardRegions)
+            return false;
+    }
+    // The pages go back, and read as zero when they are committed again.
+    if (committed && !VirtualFree(base, committed, MEM_DECOMMIT))
+        return false;
+    std::uint8_t* const sentinel = sentinelOf(base);
+    if (bytes > kTableSpan && sentinel < static_cast<std::uint8_t*>(base) + committed)
+        VirtualAlloc(sentinel, kSentinelBytes, MEM_COMMIT, PAGE_NOACCESS);
+    std::lock_guard<std::mutex> hold(k.lock);
+    if (k.count == kKeptGuardRegions)
+        return false;
+    k.base[k.count] = base;
+    k.bytes[k.count] = bytes;
+    ++k.count;
+    return true;
+}
+#else
+void* guardRegionTake(std::size_t) noexcept
+{
+    return nullptr;
+}
+bool guardRegionKeep(void*, std::size_t, std::size_t) noexcept
+{
+    return false;
+}
+#endif
 
 // ----------------------------------------------------------------- faults ---
 

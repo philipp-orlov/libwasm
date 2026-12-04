@@ -1529,7 +1529,7 @@ struct Emitter
 void* place(CodeRegion& region, std::size_t& used, Asm& as)
 {
     const std::size_t bytes = as.code.size() * 4;
-    if (used + bytes > region.bytes)
+    if (used + bytes > region.bytes || !codeRegionCommit(region, used + bytes))
         return nullptr;
     std::uint8_t* rx = region.rx + used;
     for (const Asm::Far& f : as.fars) {
@@ -1925,7 +1925,7 @@ void jitInvoke(FuncRef* f, Val* slots)
 }  // namespace detail
 }  // namespace wasm
 
-#elif !(defined(__x86_64__) && WASM_ENABLE_JIT && !defined(_WIN32))  // no code generator for this machine (x64/codegen.cpp has x86-64's)
+#elif !(defined(__x86_64__) && WASM_ENABLE_JIT)  // no code generator for this machine (x64/codegen.cpp has x86-64's)
 
 #include <cstdlib>
 

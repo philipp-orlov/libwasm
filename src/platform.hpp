@@ -21,11 +21,23 @@ struct CodeRegion
     std::uint8_t* rw = nullptr;
     std::uint8_t* rx = nullptr;
     std::size_t bytes = 0;
+    std::size_t committed = 0;  ///< the first bytes that have memory behind them
 };
 bool codeRegionCreate(std::size_t bytes, CodeRegion& out) noexcept;
 void codeRegionDestroy(CodeRegion& region) noexcept;
+/// Puts memory behind the first `end` bytes of the region, before they are written. (Windows charges a section's
+/// memory when it is committed, so a region commits as it fills; elsewhere the pages come at the first touch.)
+bool codeRegionCommit(CodeRegion& region, std::size_t end) noexcept;
 /// Tells the processor that the instructions at `rx` changed.
 void flushCode(void* rx, std::size_t bytes) noexcept;
+
+/// The address space of guarded memories, kept for the next one: Windows takes about 15 us to reserve and free 8 GiB,
+/// and about 1 us to commit in a kept reservation. `guardRegionTake` gives a reservation of `bytes` that no access
+/// reaches (a kept one, else a new one), or null. `guardRegionKeep` decommits the first `committed` bytes and keeps the
+/// reservation; false when it is not kept (the caller frees it). Elsewhere `guardRegionTake` gives null: the caller
+/// reserves.
+void* guardRegionTake(std::size_t bytes) noexcept;
+bool guardRegionKeep(void* base, std::size_t bytes, std::size_t committed) noexcept;
 
 /// Guarded memory: an access of compiled code past the end of a memory faults, and the handler turns the fault into
 /// a trap. `installFaultHandler` returns false where this is not available; `onFault` is where a faulting thread

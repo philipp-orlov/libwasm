@@ -15,7 +15,7 @@
 // clears them, so that a 64-bit move, a spill and an address need no extension.
 #include "runtime.hpp"
 
-#if defined(__x86_64__) && WASM_ENABLE_JIT && !defined(_WIN32)
+#if defined(__x86_64__) && WASM_ENABLE_JIT
 
 #include <algorithm>
 #include <atomic>
@@ -274,9 +274,28 @@ const MemAccess kStores[9] = {
 
 const Cond kIntConds[10] = {E, NE, L, B, G, A, LE, BE, GE, AE};
 
-[[noreturn]] void rtRaise(int code) { jitRaise(code); }
-void* rtCompile(InstanceData* inst, std::uint32_t index);
-void rtCallHost(InstanceData* host, Val* slots);
+[[noreturn]] WASM_JIT_ABI void rtRaise(int code) { jitRaise(code); }
+WASM_JIT_ABI void* rtCompile(InstanceData* inst, std::uint32_t index);
+WASM_JIT_ABI void rtCallHost(InstanceData* host, Val* slots);
+
+// Windows commits a thread's stack a page at a time, when the guard page below the committed part is touched. A frame
+// larger than a page touches its pages from the top before it uses them. (Linux and macOS map the stack as it is
+// reached.)
+#if defined(_WIN32)
+constexpr bool kProbeStack = true;
+#else
+constexpr bool kProbeStack = false;
+#endif
+constexpr std::uint32_t kPage = 4096;
+
+/// Touches each page of the `bytes` below the stack pointer, from the top. (Reads only; changes the flags.)
+void probeStack(Asm& as, std::uint32_t bytes)
+{
+    if (!kProbeStack)
+        return;
+    for (std::uint32_t at = kPage; at <= bytes; at += kPage)
+        as.aluMem(Asm::Cmp, false, kTmp, Mem(RSP, -std::int32_t(at)));
+}
 
 struct Emitter
 {
@@ -1560,6 +1579,18 @@ struct Emitter
             as.lea(true, kS0, Mem(RSP, -std::int32_t(frameSize)));
             as.aluMem(Asm::Cmp, true, kS0, Mem(kInst, kInstStackLimit));
             jmp(B, trap(Trap::StackExhausted));
+            if (frameSize <= 16 * kPage) {
+                probeStack(as, frameSize);
+            } else if (kProbeStack) {
+                // A page at a time, from the stack pointer down to the new one in rax.
+                Label next;
+                as.mov(true, kTmp, RSP);
+                as.bind(next);
+                as.aluImm(Asm::Sub, true, kTmp, std::int32_t(kPage));
+                as.aluMem(Asm::Cmp, false, kTmp, Mem(kTmp, 0));
+                as.alu(Asm::Cmp, true, kTmp, kS0);
+                jmp(A, next);
+            }
             as.mov(true, RSP, kS0);
         }
         calleeSaved(false);
@@ -1662,7 +1693,7 @@ struct Emitter
 void* place(CodeRegion& region, std::size_t& used, Asm& as)
 {
     const std::size_t bytes = as.code.size();
-    if (used + bytes > region.bytes)
+    if (used + bytes > region.bytes || !codeRegionCommit(region, used + bytes))
         return nullptr;
     std::uint8_t* rx = region.rx + used;
     for (const Asm::Far& f : as.fars) {
@@ -1686,7 +1717,7 @@ struct Thunks
     CodeRegion region;
     std::size_t used = 0;
     std::unordered_map<std::uint32_t, void*> enter, host;
-    void (*unwind)(int, void*, void*) = nullptr;
+    void (WASM_JIT_ABI* unwind)(int, void*, void*) = nullptr;
 };
 Thunks& thunks()
 {
@@ -1699,7 +1730,7 @@ Thunks& thunks()
             as.mov(false, RAX, RDI);
             as.mov(true, RSP, RSI);
             as.jmpReg(RDX);
-            made->unwind = reinterpret_cast<void (*)(int, void*, void*)>(place(made->region, made->used, as));
+            made->unwind = reinterpret_cast<void (WASM_JIT_ABI*)(int, void*, void*)>(place(made->region, made->used, as));
         }
         return made;
     }();
@@ -1718,6 +1749,7 @@ void* makeEnter(const FuncType& t)
     for (int r : {RBX, RBP, R12, R13, R14, R15})
         as.push(r);
     as.push(RDX);  // the slots; the stack is now aligned
+    probeStack(as, out);
     if (out)
         as.aluImm(Asm::Sub, true, RSP, std::int32_t(out));
     as.str(RSP, Mem(RCX, 0));
@@ -1777,6 +1809,7 @@ void* makeHost(const FuncType& t)
     // The slots, and the frame a multiple of 16 with the return address.
     const std::uint32_t frame = align16(std::uint32_t(std::max<std::size_t>(std::max(pl.size(), rl.size()), 1)) * 8) + 8;
     const std::int32_t in = std::int32_t(frame + 8);  // the first incoming stack value
+    probeStack(as, frame);
     as.aluImm(Asm::Sub, true, RSP, std::int32_t(frame));
     for (std::size_t i = 0; i < pl.size(); ++i) {
         const Mem slot(RSP, std::int32_t(i * 8));
@@ -1821,7 +1854,7 @@ void* thunkFor(bool host, std::uint32_t typeId, const FuncType& t)
     return slot;
 }
 
-void rtCallHost(InstanceData* host, Val* slots)
+WASM_JIT_ABI void rtCallHost(InstanceData* host, Val* slots)
 {
     FuncRef* f = &host->hostRef;
     ThreadState& ts = threadState();
@@ -1838,7 +1871,7 @@ void rtCallHost(InstanceData* host, Val* slots)
         jitRaise(int(Trap::HostError));
 }
 
-void* rtCompile(InstanceData* inst, std::uint32_t index)
+WASM_JIT_ABI void* rtCompile(InstanceData* inst, std::uint32_t index)
 {
     const ModuleData& m = *inst->module;
     jitCompile(m, index);
@@ -2035,7 +2068,7 @@ void jitInvoke(FuncRef* f, Val* slots)
     ts.activation = &act;
     const bool was = ts.inNative;
     ts.inNative = true;
-    const int r = reinterpret_cast<int (*)(void*, InstanceData*, Val*, Activation*)>(f->enter)(f->entry, f->instance, slots, &act);
+    const int r = reinterpret_cast<int (WASM_JIT_ABI*)(void*, InstanceData*, Val*, Activation*)>(f->enter)(f->entry, f->instance, slots, &act);
     ts.inNative = was;
     ts.activation = act.prev;
     ts.stackLimit = limitBefore;

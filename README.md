@@ -35,7 +35,7 @@ memory in a module.
 | Machine | Code |
 | --- | --- |
 | arm64 (Linux, macOS, Windows) | native code |
-| x86-64 (Linux, macOS) with SSE4.1 and POPCNT | native code |
+| x86-64 (Linux, macOS, Windows) with SSE4.1 and POPCNT | native code |
 | any other | the interpreter |
 
 1. `Module::compile` decodes and validates the whole module. It compiles no function.
@@ -54,11 +54,20 @@ Call it before the first `Module::compile`.
 
 The parts that depend on the system are in `src/platform.cpp`: the code region (two mappings of one memory object,
 one to write and one to run), the cache flush, the lowest stack address, and the fault handler (signals on Linux and
-macOS, a vectored exception handler on Windows). The Linux arm64 and Linux x86-64 builds are the tested ones. The
-macOS and Windows branches are written and not yet run.
+macOS, a vectored exception handler on Windows). The tested builds are Linux arm64, Linux x86-64 and Windows x86-64
+(clang-cl). The macOS and Windows arm64 branches are written and not yet run.
+
+On Windows:
+
+- Windows commits a section's memory when the section is made, so a code region commits in steps of 64 KiB as the
+  code fills it (`codeRegionCommit`).
+- Windows takes about 15 us to reserve and free 8 GiB. Up to 256 released memory reservations and 8 released code
+  regions of up to 1 MiB are kept for the next ones. Each memory reservation keeps one page committed with no access,
+  so that Windows keeps the page table of its first 2 MiB. A commit and a decommit then take about 1 us, not 5.
+- A frame larger than 4 KiB touches its stack pages from the top, as Windows commits a stack one guard page at a time.
 
 The code generators are `src/arm64/` and `src/x64/`; each has the functions that `src/runtime.hpp` declares as `jit*`.
-The x86-64 one calls the runtime's C++ functions with the System V convention, so Windows x64 runs the interpreter.
+The x86-64 one calls the runtime's C++ functions with the System V convention, also on Windows (`WASM_JIT_ABI`).
 Between WebAssembly functions both use a convention of their own (x86-64: arguments in rdi, rsi, r8-r10 and
 xmm0-xmm7; r14 the instance, r15 the base of memory). The graph (`src/ir.hpp`, `src/build.cpp`) and the register
 allocator (`src/regalloc.hpp`) do not depend on the machine.
