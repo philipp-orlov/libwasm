@@ -82,7 +82,7 @@ static int invoke(int argc, char** argv)
 
 int main(int argc, char** argv)
 {
-    // Options before the command: --interpreter, --explicit (bounds checks in the code), --eager.
+    // Options before the command: --interpreter, --explicit (bounds checks in the code), --eager, --no-inline.
     wasm::Config config;
     while (argc >= 2 && argv[1][0] == '-') {
         if (std::strcmp(argv[1], "--interpreter") == 0)
@@ -91,6 +91,8 @@ int main(int argc, char** argv)
             config.bounds = wasm::Config::Bounds::Explicit;
         else if (std::strcmp(argv[1], "--eager") == 0)
             config.eager = true;
+        else if (std::strcmp(argv[1], "--no-inline") == 0)
+            config.inlining = false;
         else
             break;
         ++argv;

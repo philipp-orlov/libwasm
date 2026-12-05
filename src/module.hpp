@@ -96,6 +96,7 @@ struct ModuleData
     std::vector<DataSegment> datas;
     std::vector<CustomSection> customs;
     std::vector<bool> declared;  ///< functions that `ref.func` may name
+    std::vector<bool> tablesWritten;  ///< tables that an instruction sets, fills, or copies or initializes into
     std::uint32_t numImportedFuncs = 0;
     std::uint32_t numImportedTables = 0;
     std::uint32_t numImportedMemories = 0;
@@ -116,8 +117,9 @@ struct ModuleData
 
 /// Decodes and validates `data` (already holding its bytes). Throws Error(Compile).
 void decodeModule(ModuleData& data);
-/// Validates the body of defined function `index` (0 is the first one the module defines).
-void validateFunction(const ModuleData& m, std::uint32_t index);
+/// Validates the body of defined function `index` (0 is the first one the module defines), and marks the tables that
+/// it writes.
+void validateFunction(const ModuleData& m, std::uint32_t index, std::vector<bool>& tablesWritten);
 /// The number for a function type, the same for equal types across all modules of the process.
 std::uint32_t internType(const FuncType& type);
 

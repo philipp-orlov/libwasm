@@ -606,8 +606,9 @@ struct Decoder
         if (m.memories.size() > 1)
             r.fail("multiple memories are not supported");
 
+        m.tablesWritten.assign(m.tables.size(), false);
         for (std::uint32_t i = 0; i < m.bodies.size(); ++i)
-            validateFunction(m, i);
+            validateFunction(m, i, m.tablesWritten);
 
         // The types a host reads.
         for (const ImportDecl& d : m.imports) {

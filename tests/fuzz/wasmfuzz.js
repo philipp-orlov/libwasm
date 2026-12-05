@@ -1,8 +1,9 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
-// A differential fuzzer: random valid modules, each export run natively, with explicit bounds and in the interpreter
-// through the wasm tool. The three give the same result or the same trap; a module where they do not stays in OUTDIR.
+// A differential fuzzer: random valid modules, each export run natively, with explicit bounds, in the interpreter and
+// with no inlining through the wasm tool. The four give the same result or the same trap; a module where they do not
+// stays in OUTDIR.
 //
 //     node wasmfuzz.js WASM_TOOL COUNT SEED [OUTDIR]
 'use strict';
@@ -78,7 +79,8 @@ function makeWorker(fi, sigs, nWorkers) {
     const counters = [locals.length, locals.length + 1, locals.length + 2];
     locals.push(I32, I32, I32); extra.push(I32, I32, I32);
     const user = locals.slice(0, counters[0] - 2).map((t, i) => ({ t, i }));
-    let budget = 400;
+    // A small worker is small enough to be inlined into its callers.
+    let budget = chance(0.5) ? 3 + R(15) : 400;
     let loopDepth = 0;
 
     const canon = (t, e) => {
@@ -185,6 +187,11 @@ function makeWorker(fi, sigs, nWorkers) {
     }
     function stmt(depth) {
         budget--;
+        if (depth > 0 && chance(0.04)) {
+            // an early return, from inside whatever is open
+            const value = sig.results.length ? expr(sig.results[0], 2) : [];
+            return [...expr(I32, 2), 0x04, 0x40, ...value, 0x0f, 0x0b];
+        }
         const r = R(100);
         if (r < 35 && user.length) {
             const l = pick(user);
@@ -307,12 +314,13 @@ for (let m = 0; m < count; m++) {
         const a = run(['invoke', file, 'run' + k]);
         const b = run(['--interpreter', 'invoke', file, 'run' + k]);
         const c = run(['--explicit', 'invoke', file, 'run' + k]);
+        const d = run(['--no-inline', 'invoke', file, 'run' + k]);
         if (a.startsWith('error')) { traps++; trapKinds[a.trim()] = (trapKinds[a.trim()] || 0) + 1; }
         if (a === 'TIMEOUT' && b === 'TIMEOUT') continue;
-        if (a !== b || a !== c) {
+        if (a !== b || a !== c || a !== d) {
             bad++;
             ok = false;
-            console.log('MISMATCH', file, 'run' + k, JSON.stringify({ native: a.trim(), interp: b.trim(), explicit: c.trim() }));
+            console.log('MISMATCH', file, 'run' + k, JSON.stringify({ native: a.trim(), interp: b.trim(), explicit: c.trim(), noInline: d.trim() }));
         }
     }
     if (ok)

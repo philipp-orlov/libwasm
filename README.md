@@ -42,12 +42,16 @@ memory in a module.
 2. Each function has a 12-byte stub. The first call compiles the function and patches the stub into a branch.
 3. The compiler makes an SSA graph from the function, cleans it, selects arm64 or x86-64 instructions, and gives registers
    by linear scan.
-4. A memory reserves 8 GiB of address space. An access past the end faults, and the fault handler makes the trap.
+4. The graph has the body of each called function of 64 bytes or less in place of the call (inlining). This goes
+   4 calls deep at most, and 2 levels deep into a function's own recursion. It stops when the inlined bodies come to
+   512 bytes or to the size of the function, whichever is more. A `call_indirect` with a constant index is a direct
+   call when the table cannot change: the module defines the table, does not export it, and no instruction writes it.
+5. A memory reserves 8 GiB of address space. An access past the end faults, and the fault handler makes the trap.
    The code has no bounds check. `Config::Bounds::Explicit` compares each access with the size instead.
-5. A call between functions of one instance is a direct branch. A call from JavaScript or C++ enters through one
+6. A call between functions of one instance is a direct branch. A call from JavaScript or C++ enters through one
    thunk for each function type.
 
-`wasm::configure` selects the back end, the bounds mode, eager compilation, the stack limit and the memory limit.
+`wasm::configure` selects the back end, the bounds mode, eager compilation, inlining, the stack limit and the memory limit.
 Call it before the first `Module::compile`.
 
 ### Other machines and systems
@@ -77,21 +81,22 @@ allocator (`src/regalloc.hpp`) do not depend on the machine.
 ```sh
 git submodule update --init
 cmake -S . -B build -G Ninja && ninja -C build
-build/wasm invoke module.wasm name 1 2          # --interpreter, --explicit, --eager go before the command
+build/wasm invoke module.wasm name 1 2          # --interpreter, --explicit, --eager, --no-inline go before the command
 ```
 
 The tests are the scripts of the specification (https://github.com/WebAssembly/testsuite). `tests/spec/wast2json.js`
 converts them (it needs node):
 
 ```sh
-tests/spec/run.sh TESTSUITE_DIR build/spec_runner [--interpreter|--explicit|--eager]
+tests/spec/run.sh TESTSUITE_DIR build/spec_runner [--interpreter|--explicit|--eager|--no-inline]
 ```
 
-Result on Linux arm64 and on Linux x86-64, December 2026: 33,777 commands pass in each mode and 19 fail. The 19 use features from the
+Result on Linux arm64, Linux x86-64 and Windows x86-64, December 2026: 33,777 commands pass in each mode and 19 fail.
+With inlining, the result on Linux x86-64 and Windows x86-64 is the same in each mode, `--no-inline` too; arm64 was not run again. The 19 use features from the
 "Not there" list (binary forms of multiple memories, 64-bit memories, typed references and `v128`).
 
-`tests/fuzz/wasmfuzz.js` makes random valid modules and runs each export natively, with explicit bounds and in the
-interpreter; the three must give the same result or the same trap (it needs node):
+`tests/fuzz/wasmfuzz.js` makes random valid modules and runs each export natively, with explicit bounds, in the
+interpreter and with no inlining. The four must give the same result or the same trap (it needs node):
 
 ```sh
 node tests/fuzz/wasmfuzz.js build/wasm 200 SEED [OUTDIR]   # a module that disagrees stays in OUTDIR

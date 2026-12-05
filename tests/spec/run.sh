@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs the specification's test scripts: run.sh TESTSUITE_DIR SPEC_RUNNER [--interpreter|--explicit|--eager]
+# Runs the specification's test scripts: run.sh TESTSUITE_DIR SPEC_RUNNER [--interpreter|--explicit|--eager|--no-inline]
 # TESTSUITE_DIR is a checkout of https://github.com/WebAssembly/testsuite. Needs node for the conversion.
 set -e
 suite=$1

@@ -31,9 +31,11 @@ struct Validator
     std::vector<std::uint8_t> locals;
     std::vector<std::uint8_t> stack;
     std::vector<Ctrl> ctrls;
+    std::vector<bool>& written;
 
-    Validator(const ModuleData& module, const FuncBody& body, const FuncType& type)
-        : m(module), r(module.bytes.data(), module.bytes.data() + body.begin, module.bytes.data() + body.end), sig(type) {}
+    Validator(const ModuleData& module, const FuncBody& body, const FuncType& type, std::vector<bool>& tablesWritten)
+        : m(module), r(module.bytes.data(), module.bytes.data() + body.begin, module.bytes.data() + body.end), sig(type),
+          written(tablesWritten) {}
 
     void push(std::uint8_t t) { stack.push_back(t); }
     void push(ValType t) { stack.push_back(std::uint8_t(t)); }
@@ -355,6 +357,7 @@ struct Validator
                 }
                 case 0x26: {
                     const std::uint32_t t = tableIndex();
+                    written[t] = true;
                     pop(m.tables[t].element);
                     pop(ValType::I32);
                     break;
@@ -468,6 +471,7 @@ struct Validator
             case 12: {  // table.init
                 const std::uint32_t seg = r.u32();
                 const std::uint32_t t = tableIndex();
+                written[t] = true;
                 if (seg >= m.elems.size())
                     r.fail("unknown elem segment");
                 if (m.elems[seg].type != m.tables[t].element)
@@ -482,6 +486,7 @@ struct Validator
             case 14: {  // table.copy
                 const std::uint32_t dst = tableIndex();
                 const std::uint32_t src = tableIndex();
+                written[dst] = true;
                 if (m.tables[dst].element != m.tables[src].element)
                     r.fail("type mismatch");
                 pop(ValType::I32); pop(ValType::I32); pop(ValType::I32);
@@ -500,6 +505,7 @@ struct Validator
                 break;
             case 17: {  // table.fill
                 const std::uint32_t t = tableIndex();
+                written[t] = true;
                 pop(ValType::I32);
                 pop(m.tables[t].element);
                 pop(ValType::I32);
@@ -512,9 +518,9 @@ struct Validator
 
 }  // namespace
 
-void validateFunction(const ModuleData& m, std::uint32_t index)
+void validateFunction(const ModuleData& m, std::uint32_t index, std::vector<bool>& tablesWritten)
 {
-    Validator v(m, m.bodies[index], m.funcType(m.numImportedFuncs + index));
+    Validator v(m, m.bodies[index], m.funcType(m.numImportedFuncs + index), tablesWritten);
     v.run();
 }
 

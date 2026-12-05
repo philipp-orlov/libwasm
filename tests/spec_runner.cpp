@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Runs the commands of the specification's test scripts, as tests/spec/wast2json.js writes them (the JSON of wabt's
-// wast2json): spec_runner [--interpreter] [--explicit] FILE.json... One line for each file: passed, failed, skipped.
+// wast2json): spec_runner [--interpreter] [--explicit] [--eager] [--no-inline] FILE.json... One line for each file: passed, failed, skipped.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -415,6 +415,8 @@ int main(int argc, char** argv)
             config.bounds = wasm::Config::Bounds::Explicit;
         else if (std::strcmp(argv[first], "--eager") == 0)
             config.eager = true;
+        else if (std::strcmp(argv[first], "--no-inline") == 0)
+            config.inlining = false;
     }
     wasm::configure(config);
     int failures = 0;

@@ -3,6 +3,7 @@
 
 // From the bytes of a function to its graph, in one pass: the operand stack and the locals are tracked as node
 // numbers, and a join of control flow makes a phi where two paths bring different values.
+#include <algorithm>
 #include <string>
 
 #include "ir.hpp"
@@ -84,9 +85,15 @@ namespace {
 
 constexpr std::uint8_t kI32 = 0x7F, kI64 = 0x7E, kF32 = 0x7D, kF64 = 0x7C;
 
+// Inlining: a call of a defined function of at most kInlineSize bytes is built in place, kInlineDepth calls deep at
+// most, until the inlined bodies of a function come to its own size or kInlineBudget bytes, whichever is more. A
+// function inlines into itself kInlineRecursion levels deep.
+constexpr std::size_t kInlineSize = 64, kInlineDepth = 4, kInlineBudget = 512, kInlineRecursion = 2;
+constexpr std::uint8_t kInlined = 0xFF;  ///< the frame of an inlined body: a block that ends after the call
+
 struct Ctrl
 {
-    std::uint8_t op = 0;       ///< 0 function, 0x02 block, 0x03 loop, 0x04 if, 0x05 else
+    std::uint8_t op = 0;       ///< 0 function, 0x02 block, 0x03 loop, 0x04 if, 0x05 else, kInlined
     bool dead = false;         ///< opened in code that is not reached
     std::uint32_t height = 0;  ///< of the stack under the parameters
     std::uint32_t nparams = 0, nresults = 0;
@@ -119,6 +126,19 @@ struct Builder
     std::int32_t currentLoop = -1;
     std::uint32_t cur = 0;
     bool reachable = true;
+
+    /// A call built in place: what the caller had, back at the end of the callee's body.
+    struct Inlined
+    {
+        std::uint32_t func = 0;
+        std::size_t frame = 0;  ///< the callee's frame in ctrls
+        const std::uint8_t* p = nullptr;
+        std::vector<std::uint8_t> localTypes;
+        std::vector<std::uint32_t> locals;
+        std::uint32_t loopCounter = 0;
+    };
+    std::vector<Inlined> inlined;
+    std::size_t inlineLeft = 0;  ///< bytes of bodies that may still be inlined
 
     Builder(const ModuleData& module, Graph& graph, const FuncBody& body)
         : m(module), g(graph), p(module.bytes.data() + body.begin), end(module.bytes.data() + body.end) {}
@@ -225,12 +245,15 @@ struct Builder
     {
         Block& mb = g.blocks[c.merge];
         const std::size_t base = stack.size() - c.nresults;
+        // (After an inlined body the caller's locals come back: the callee's need no join.)
+        const bool keepLocals = c.op != kInlined;
         if (mb.preds.empty()) {
-            c.mergeLocals = locals;
+            if (keepLocals)
+                c.mergeLocals = locals;
             c.mergeVals.assign(stack.begin() + std::ptrdiff_t(base), stack.end());
         } else {
             const std::size_t npreds = mb.preds.size();
-            for (std::size_t i = 0; i < locals.size(); ++i)
+            for (std::size_t i = 0; keepLocals && i < locals.size(); ++i)
                 mergeValue(c.mergeLocals[i], locals[i], c.merge, npreds, localTypes[i]);
             for (std::uint32_t i = 0; i < c.nresults; ++i)
                 mergeValue(c.mergeVals[i], stack[base + i], c.merge, npreds, c.resultType(i));
@@ -413,6 +436,8 @@ struct Builder
         }
         if (cb && y == 0) {
             switch (op) {
+                case OpI32And: case OpI32Mul: return constant(kI32, 0);
+                case OpI64And: case OpI64Mul: return constant(kI64, 0);
                 case OpI32Add: case OpI32Sub: case OpI32Or: case OpI32Xor: case OpI32Shl: case OpI32ShrS: case OpI32ShrU:
                 case OpI64Add: case OpI64Sub: case OpI64Or: case OpI64Xor: case OpI64Shl: case OpI64ShrS: case OpI64ShrU:
                     return a;
@@ -485,6 +510,147 @@ struct Builder
             push(add(OpResult, std::uint8_t(t.results[i]), call, 0, 0, i));
     }
 
+    /// The declarations of a body's locals at `p`: each one starts as zero.
+    void declareLocals()
+    {
+        std::uint32_t zero[256] = {};
+        for (std::uint32_t groups = readU32(p); groups; --groups) {
+            const std::uint32_t n = readU32(p);
+            const std::uint8_t t = *p++;
+            if (n && !zero[t])
+                zero[t] = constant(t, 0);
+            localTypes.insert(localTypes.end(), n, t);
+            locals.insert(locals.end(), n, zero[t]);
+        }
+    }
+
+    void call(std::uint32_t f)
+    {
+        if (shouldInline(f)) {
+            inlineCall(f);
+            return;
+        }
+        const FuncType& t = m.funcType(f);
+        Node node;
+        node.op = OpCall;
+        node.type = t.results.empty() ? 0 : std::uint8_t(t.results[0]);
+        node.imm = f;
+        variadic(node, std::uint32_t(t.params.size()));
+        g.nodes.push_back(node);
+        g.hasCalls = true;
+        pushResults(std::uint32_t(g.nodes.size() - 1), t);
+    }
+
+    static constexpr std::uint32_t kNoFunc = 0xFFFFFFFFu;
+
+    /// The function at `index` of a table that holds the same functions in every instance, from its instantiation on:
+    /// the module defines the table, does not export it and has no instruction that writes it, so only its active
+    /// segments fill it. kNoFunc when the table is not such a one, or the entry is null or not known.
+    std::uint32_t fixedEntry(std::uint32_t table, std::uint32_t index) const
+    {
+        if (table < m.numImportedTables || m.tablesWritten[table] || index >= m.tables[table].limits.min)
+            return kNoFunc;
+        for (const ExportDecl& e : m.exports)
+            if (e.kind == ExternKind::Table && e.index == table)
+                return kNoFunc;
+        std::uint32_t f = kNoFunc;
+        for (const ElemSegment& seg : m.elems) {
+            if (seg.mode != ElemSegment::Active || seg.table != table)
+                continue;
+            const std::uint8_t* q = m.bytes.data() + seg.offset.begin;
+            if (*q++ != 0x41)
+                return kNoFunc;  // an offset from a global
+            const std::uint32_t at = std::uint32_t(readS32(q));
+            if (index < at || index - at >= seg.count())
+                continue;
+            // A later segment writes over an earlier one.
+            f = kNoFunc;
+            if (!seg.usesExprs) {
+                f = seg.funcs[index - at];
+            } else {
+                q = m.bytes.data() + seg.exprs[index - at].begin;
+                if (*q++ == 0xD2)
+                    f = readU32(q);
+            }
+        }
+        return f;
+    }
+
+    // --------------------------------------------------------- inlining ---
+
+    bool shouldInline(std::uint32_t f) const
+    {
+        if (f < m.numImportedFuncs || inlined.size() >= kInlineDepth || !config().inlining)
+            return false;
+        const FuncBody& body = m.bodies[f - m.numImportedFuncs];
+        const std::size_t size = body.end - body.begin;
+        if (size > kInlineSize || size > inlineLeft)
+            return false;
+        std::size_t open = f == g.funcIndex;
+        for (const Inlined& i : inlined)
+            open += i.func == f;
+        return open <= kInlineRecursion;
+    }
+
+    /// Builds the body of `f` in place of a call: its frame is a block with the function's results, and the arguments
+    /// on the stack are its first locals.
+    void inlineCall(std::uint32_t f)
+    {
+        const FuncType& t = m.funcType(f);
+        const FuncBody& body = m.bodies[f - m.numImportedFuncs];
+        inlineLeft -= body.end - body.begin;
+        Inlined saved;
+        saved.func = f;
+        saved.frame = ctrls.size();
+        saved.p = p;
+        saved.localTypes = std::move(localTypes);
+        saved.locals = std::move(locals);
+        saved.loopCounter = loopCounter;
+        const std::size_t nparams = t.params.size();
+        for (const ValType pt : t.params)
+            localTypes.push_back(std::uint8_t(pt));
+        locals.assign(stack.end() - std::ptrdiff_t(nparams), stack.end());
+        stack.resize(stack.size() - nparams);
+        p = m.bytes.data() + body.begin;
+        declareLocals();
+        // The callee's loops come after all that prescan found so far.
+        loopCounter = std::uint32_t(loopAssigned.size());
+        prescan(p);
+        Ctrl c;
+        c.op = kInlined;
+        c.type = &t;
+        c.nresults = std::uint32_t(t.results.size());
+        c.height = std::uint32_t(stack.size());
+        c.merge = newBlock();
+        ctrls.push_back(std::move(c));
+        inlined.push_back(std::move(saved));
+    }
+
+    /// The `end` of an inlined body: the results are on the stack, and the caller goes on.
+    void endInline()
+    {
+        Ctrl& c = ctrls.back();
+        const bool joined = !g.blocks[c.merge].preds.empty();
+        if (joined) {
+            if (reachable) {
+                mergeInto(c);
+                jump(c.merge);
+            }
+            startBlock(c.merge);
+            stack.resize(c.height);
+            stack.insert(stack.end(), c.mergeVals.begin(), c.mergeVals.end());
+        } else if (!reachable) {
+            stack.resize(c.height);  // no path returns: the code after the call is not reached
+        }
+        Inlined& saved = inlined.back();
+        p = saved.p;
+        localTypes = std::move(saved.localTypes);
+        locals = std::move(saved.locals);
+        loopCounter = saved.loopCounter;
+        ctrls.pop_back();
+        inlined.pop_back();
+    }
+
     void run()
     {
         g.module = &m;
@@ -498,16 +664,9 @@ struct Builder
             localTypes.push_back(std::uint8_t(g.sig->params[i]));
             locals.push_back(add(OpParam, localTypes.back(), 0, 0, 0, i));
         }
-        std::uint32_t zero[256] = {};
-        for (std::uint32_t groups = readU32(p); groups; --groups) {
-            const std::uint32_t n = readU32(p);
-            const std::uint8_t t = *p++;
-            if (n && !zero[t])
-                zero[t] = constant(t, 0);
-            localTypes.insert(localTypes.end(), n, t);
-            locals.insert(locals.end(), n, zero[t]);
-        }
+        declareLocals();
         prescan(p);
+        inlineLeft = std::max<std::size_t>(kInlineBudget, std::size_t(end - p));
 
         Ctrl top;
         top.op = 0;
@@ -628,6 +787,10 @@ struct Builder
                 }
                 case 0x0B: {
                     Ctrl& c = ctrls.back();
+                    if (c.op == kInlined) {
+                        endInline();
+                        break;
+                    }
                     if (c.op == 0) {
                         if (reachable)
                             emitReturn();
@@ -732,25 +895,27 @@ struct Builder
                     break;
                 }
                 case 0x0F:
-                    emitReturn();
+                    if (inlined.empty())
+                        emitReturn();
+                    else
+                        branchTo(std::uint32_t(ctrls.size() - 1 - inlined.back().frame));
                     reachable = false;
                     break;
-                case 0x10: {
-                    const std::uint32_t f = readU32(p);
-                    const FuncType& t = m.funcType(f);
-                    Node node;
-                    node.op = OpCall;
-                    node.type = t.results.empty() ? 0 : std::uint8_t(t.results[0]);
-                    node.imm = f;
-                    variadic(node, std::uint32_t(t.params.size()));
-                    g.nodes.push_back(node);
-                    g.hasCalls = true;
-                    pushResults(std::uint32_t(g.nodes.size() - 1), t);
+                case 0x10:
+                    call(readU32(p));
                     break;
-                }
                 case 0x11: {
                     const std::uint32_t type = readU32(p);
                     const std::uint32_t table = readU32(p);
+                    std::uint64_t index;
+                    if (config().inlining && constOf(stack.back(), index)) {
+                        const std::uint32_t f = fixedEntry(table, std::uint32_t(index));
+                        if (f != kNoFunc && m.typeIds[m.funcTypes[f]] == m.typeIds[type]) {
+                            pop();
+                            call(f);
+                            break;
+                        }
+                    }
                     const FuncType& t = m.types[type];
                     Node node;
                     node.op = OpCallIndirect;

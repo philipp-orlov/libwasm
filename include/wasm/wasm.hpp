@@ -200,6 +200,9 @@ struct Config
     Bounds bounds = Bounds::Auto;
     /// Compile every function when the module is compiled, not at its first call.
     bool eager = false;
+    /// Build the body of a small function into its callers in place of the calls, and make a call through a table that
+    /// cannot change a direct call.
+    bool inlining = true;
     /// Bytes of the native stack a call into WebAssembly may use before it traps with StackExhausted.
     std::size_t maxStack = 1u << 20;
     /// The most a memory may grow to, in pages, whatever its type says.
