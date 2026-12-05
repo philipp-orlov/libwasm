@@ -140,7 +140,7 @@ struct Graph
         if (n.flags & kVariadic) {
             for (std::uint32_t i = 0; i < n.d; ++i)
                 f(extra[n.aux + i]);
-        } else if (n.d) {
+        } else if (n.d && n.op != OpBrTable) {  // a br_table's d is its count of targets
             f(n.d);
         }
     }
@@ -157,7 +157,7 @@ struct Graph
         if (n.flags & kVariadic) {
             for (std::uint32_t i = 0; i < n.d; ++i)
                 f(extra[n.aux + i]);
-        } else if (n.d) {
+        } else if (n.d && n.op != OpBrTable) {
             f(n.d);
         }
     }

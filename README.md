@@ -102,6 +102,12 @@ interpreter and with no inlining. The four must give the same result or the same
 node tests/fuzz/wasmfuzz.js build/wasm 200 SEED [OUTDIR]   # a module that disagrees stays in OUTDIR
 ```
 
+`tests/regress.js` runs modules that showed a bug once, in each mode (it needs node):
+
+```sh
+node tests/regress.js build/wasm
+```
+
 `WASM_DUMP_CODE=PREFIX` writes the machine code of each compiled function to `PREFIX.<index>.<offset>.bin`.
 
 ## Known limits
