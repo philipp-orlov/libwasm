@@ -31,6 +31,7 @@ struct Dead
 {
     LifeNode::Kind kind;
     void* object;
+    const LifeNode* node;  ///< its key for the host (`LifeHooks`)
 };
 
 template <class F>
@@ -95,7 +96,7 @@ void gather(LifeNode* c, std::vector<Dead>& dead)
             list.erase(std::remove(list.begin(), list.end(), n), list.end());
             n->pendingIn = nullptr;
         }
-        dead.push_back(Dead{n->kind, n->object});
+        dead.push_back(Dead{n->kind, n->object, n});
     }
     // The edges from what goes to what stays.
     for (LifeNode* n : gSeen) {
@@ -121,6 +122,10 @@ void destroy(std::vector<Dead>& dead) noexcept
             inst->memory = nullptr;
         }
     }
+    if (gLifeHooks.gone)
+        for (const Dead& d : dead)
+            if (d.kind != LifeNode::Kind::Memory)
+                gLifeHooks.gone(d.node);
     for (const Dead& d : dead) {
         switch (d.kind) {
             case LifeNode::Kind::Instance: delete static_cast<Instance*>(d.object); break;
@@ -207,24 +212,32 @@ void nodeDep(LifeNode& from, LifeNode& to)
 {
     if (&from == &to)
         return;
-    std::lock_guard<std::mutex> lock(gLock);
-    from.deps.push_back(&to);
-    ++to.inEdges;
+    {
+        std::lock_guard<std::mutex> lock(gLock);
+        from.deps.push_back(&to);
+        ++to.inEdges;
+    }
+    if (gLifeHooks.hold && to.kind != LifeNode::Kind::Memory)
+        gLifeHooks.hold(&from, &to);
 }
 
 void nodeHold(LifeNode& from, LifeNode& to, std::uint64_t count)
 {
     if (&from == &to || !count)
         return;
-    std::lock_guard<std::mutex> lock(gLock);
-    for (auto& r : from.refs) {
-        if (r.first == &to) {
-            r.second += count;
-            return;
+    {
+        std::lock_guard<std::mutex> lock(gLock);
+        for (auto& r : from.refs) {
+            if (r.first == &to) {
+                r.second += count;
+                return;
+            }
         }
+        from.refs.emplace_back(&to, count);
+        ++to.inEdges;
     }
-    from.refs.emplace_back(&to, count);
-    ++to.inEdges;
+    if (gLifeHooks.hold)
+        gLifeHooks.hold(&from, &to);
 }
 
 void nodeDrop(LifeNode& from, LifeNode& to, std::uint64_t count) noexcept
@@ -232,6 +245,7 @@ void nodeDrop(LifeNode& from, LifeNode& to, std::uint64_t count) noexcept
     if (&from == &to || !count)
         return;
     std::vector<Dead> dead;
+    bool last = false;
     try {
         std::lock_guard<std::mutex> lock(gLock);
         for (std::size_t i = 0; i < from.refs.size(); ++i) {
@@ -244,11 +258,14 @@ void nodeDrop(LifeNode& from, LifeNode& to, std::uint64_t count) noexcept
             from.refs[i] = from.refs.back();
             from.refs.pop_back();
             --to.inEdges;
+            last = true;
             suspect(&to, dead);
             break;
         }
     } catch (...) {
     }
+    if (last && gLifeHooks.drop)
+        gLifeHooks.drop(&from, &to);  // (before `to` may go)
     destroy(dead);
 }
 

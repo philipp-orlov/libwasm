@@ -103,6 +103,11 @@ void configure(const Config& c)
     detail::gConfig = c;
 }
 void setExternRefHooks(const ExternRefHooks& hooks) noexcept { detail::gExternHooks = hooks; }
+void setLifeHooks(const LifeHooks& hooks) noexcept { detail::gLifeHooks = hooks; }
+const void* Table::lifeKey() const noexcept { return &detail::nodeOf(data_); }
+const void* Global::lifeKey() const noexcept { return &detail::nodeOf(data_); }
+const void* Function::lifeKey() const noexcept { return &ref_->instance->node; }
+const void* Instance::lifeKey() const noexcept { return &data_->node; }
 const char* backendName() noexcept
 {
 #if defined(__x86_64__) || defined(_M_X64)

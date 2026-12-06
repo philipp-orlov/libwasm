@@ -3,7 +3,7 @@
 
 // What keeps what alive: instances that keep each other through a table go when the last handle does, a table lets go
 // of an instance when its last function leaves the table, the host hears of every externref a table or a global takes
-// and gives back, and the table of fault ranges grows.
+// and gives back and of who refers to whom, and the table of fault ranges grows.
 
 #include <cstdio>
 #include <cstring>
@@ -319,6 +319,92 @@ void ranges()
     }
 }
 
+// What the host hears of who refers to whom (`LifeHooks`).
+std::map<std::pair<const void*, const void*>, int> gEdges;
+std::vector<const void*> gGone;
+int gDrops = 0;
+
+void lifeHooks()
+{
+    wasm::LifeHooks hooks;
+    hooks.hold = [](const void* from, const void* to) { ++gEdges[{from, to}]; };
+    hooks.drop = [](const void* from, const void* to) {
+        ++gDrops;
+        if (--gEdges[{from, to}] == 0)
+            gEdges.erase({from, to});
+    };
+    hooks.gone = [](const void* key) { gGone.push_back(key); };
+    wasm::setLifeHooks(hooks);
+    const auto wentAway = [](const void* key) {
+        int n = 0;
+        for (const void* k : gGone)
+            n += k == key;
+        return n;
+    };
+    {
+        auto alive = std::make_shared<int>(0);
+        wasm::TableType tt;
+        tt.element = wasm::ValType::FuncRef;
+        tt.limits.min = 2;
+        auto t = wasm::Table::create(tt);
+        auto h = hostFunction(alive);
+        const void* const tk = t->lifeKey();
+        const void* const hk = h->lifeKey();
+        CHECK(tk != hk);
+        auto b = wasm::Instance::create(compile(userModule(false)), {wasm::Extern(h), wasm::Extern(t)});
+        const void* const bk = b->lifeKey();
+        // The instance refers to what it imports, and the table to the instance whose function it holds.
+        CHECK(gEdges.size() == 3);
+        CHECK((gEdges[{bk, hk}] == 1));
+        CHECK((gEdges[{bk, tk}] == 1));
+        CHECK((gEdges[{tk, bk}] == 1));
+        CHECK(b->exportedFunction("f")->lifeKey() == bk);
+        CHECK(wasm::Function::fromRef(t->get(0).ref)->lifeKey() == bk);
+        // A second place for the same function is no second reference, and the first place left is no end of it.
+        t->set(1, t->get(0));
+        CHECK((gEdges[{tk, bk}] == 1));
+        t->set(0, wasm::Val::fromRef(nullptr));
+        CHECK(gDrops == 0);
+        t->set(1, wasm::Val::fromRef(nullptr));
+        CHECK(gDrops == 1);
+        CHECK(gEdges.size() == 2);
+        // The host function in the table: the table refers to it.
+        t->set(0, wasm::Val::fromRef(h->ref()));
+        CHECK((gEdges[{tk, hk}] == 1));
+        h.reset();
+        b.reset();
+        CHECK(wentAway(bk) == 1);
+        CHECK(wentAway(hk) == 0);  // the table has it
+        CHECK(*alive == 1);
+        t.reset();
+        CHECK(wentAway(tk) == 1);
+        CHECK(wentAway(hk) == 1);
+        CHECK(*alive == 0);
+        CHECK(gGone.size() == 3);
+    }
+    // An instance that could not be made is gone too, and a memory is never spoken of.
+    {
+        gEdges.clear();
+        gGone.clear();
+        auto alive = std::make_shared<int>(0);
+        auto a = wasm::Instance::create(compile(ownerModule()), {wasm::Extern(hostFunction(alive))});
+        const void* const ak = a->lifeKey();
+        CHECK(a->exported("t").table->lifeKey() == ak);
+        CHECK(gEdges.size() == 1);
+        bool failed = false;
+        try {
+            wasm::Instance::create(compile(userModule(false)), {wasm::Extern(hostFunction(alive))});
+        } catch (const wasm::Error&) {
+            failed = true;
+        }
+        CHECK(failed);
+        a.reset();
+        CHECK(*alive == 0);
+        CHECK(wentAway(ak) == 1);
+    }
+    wasm::setLifeHooks(wasm::LifeHooks());
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -331,6 +417,7 @@ int main(int argc, char** argv)
     cycles();
     externRefs();
     ranges();
+    lifeHooks();
     if (gFailed) {
         std::printf("%d failed\n", gFailed);
         return 1;

@@ -128,6 +128,7 @@ constexpr std::uint32_t kMaxTableElements = 10000000;
 }  // namespace
 
 ExternRefHooks gExternHooks;
+LifeHooks gLifeHooks;
 
 TableData::TableData(const TableType& t)
 {

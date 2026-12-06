@@ -111,8 +111,14 @@ node tests/regress.js build/wasm
 
 `ctest` runs `tests/lifetime_test.cpp`, natively and in the interpreter: instances that keep each other through a table go
 with the last handle, a table lets go of an instance when its last function leaves it, the host hears of each
-externref a table or a global takes and gives back (`wasm::setExternRefHooks`), and more than 4,096 memories live at
-one time.
+externref a table or a global takes and gives back (`wasm::setExternRefHooks`) and of who refers to whom
+(`wasm::setLifeHooks`), and more than 4,096 memories live at one time.
+
+A host with a collector of its own gives it those references: a host function holds a value of the host's, and when
+that value reaches a handle of the instance that imports the function, only the host's collector can tell that the two
+keep nothing but each other. `lifeKey()` of a handle names what lives and dies as one with it (an instance with all it
+defines, a host function, a table or a global of the host's); `LifeHooks::hold` and `drop` say when one of them begins
+and ceases to refer to another (an import, a function in a table or a global), `gone` when one ends.
 
 `WASM_DUMP_CODE=PREFIX` writes the machine code of each compiled function to `PREFIX.<index>.<offset>.bin`.
 

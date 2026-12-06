@@ -294,6 +294,7 @@ extern int gNativeCode;
 /// What configure set (api.cpp). (wasm::config() is a call into api.cpp; an entry from the host reads it every time.)
 extern Config gConfig;
 extern ExternRefHooks gExternHooks;
+extern LifeHooks gLifeHooks;
 bool nativeCodeSlow() noexcept;
 inline bool nativeCode() noexcept { return gNativeCode ? gNativeCode > 0 : nativeCodeSlow(); }
 bool guardedMemory() noexcept;

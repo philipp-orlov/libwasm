@@ -228,6 +228,24 @@ struct ExternRefHooks
 };
 void setExternRefHooks(const ExternRefHooks& hooks) noexcept;
 
+/// What keeps what alive, for a host whose own collector has to see it: a host function holds a value of the host's,
+/// and that value may reach a handle of the very instance that calls the function. Everything that lives and dies as
+/// one -- an instance with all it defines, a host function, a table or a global the host made -- has a key: the
+/// `lifeKey()` of any handle of it. `hold` is called when `from` begins to refer to `to`: an instance to what it
+/// imports a function, a table or a global from (once for each), and a table or a global (or the instance that defines
+/// it) to the instance or the host function of a function put in it (once, however many places hold one). `drop` is
+/// called when the last such place lets go. `gone` is called when what has the key ends: its references end with it,
+/// with no `drop`, and the key may be given to something new. A memory refers to nothing, and nothing is said of one.
+/// All three are called on the thread that made the change, with no lock of the library's held, `gone` also from a
+/// handle's destructor; they must not throw. Process-wide; set them before the first instance is made.
+struct LifeHooks
+{
+    void (*hold)(const void* from, const void* to) = nullptr;
+    void (*drop)(const void* from, const void* to) = nullptr;
+    void (*gone)(const void* key) = nullptr;
+};
+void setLifeHooks(const LifeHooks& hooks) noexcept;
+
 // --------------------------------------------------------------- module ---
 
 /// A compiled module: immutable, and safe to share between threads.
@@ -300,6 +318,8 @@ public:
     std::int64_t grow(std::uint32_t delta, Val init = Val::fromRef(nullptr));
 
     detail::TableData* data_ptr() const noexcept { return data_; }
+    /// What it lives and dies with (`LifeHooks`): itself, or the instance that defines it.
+    const void* lifeKey() const noexcept;
 
 private:
     Table();
@@ -320,6 +340,8 @@ public:
     void set(Val value);
 
     detail::GlobalData* data_ptr() const noexcept { return data_; }
+    /// What it lives and dies with (`LifeHooks`): itself, or the instance that defines it.
+    const void* lifeKey() const noexcept;
 
 private:
     Global();
@@ -351,6 +373,8 @@ public:
     static std::shared_ptr<Function> fromRef(void* ref);
     /// Its index in the function index space of its instance; 0 for a host function.
     std::uint32_t index() const noexcept;
+    /// What it lives and dies with (`LifeHooks`): its instance, or itself for a host function.
+    const void* lifeKey() const noexcept;
 
 private:
     Function();
@@ -392,6 +416,8 @@ public:
     std::shared_ptr<Memory> exportedMemory(std::string_view name);
 
     detail::InstanceData* data() const noexcept { return data_; }
+    /// The key of the instance and all it defines (`LifeHooks`).
+    const void* lifeKey() const noexcept;
 
 private:
     Instance();
