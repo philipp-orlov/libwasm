@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <new>
 
 #include "wasm/wasm.hpp"
 
@@ -302,31 +303,40 @@ bool guardRegionKeep(void*, std::size_t, std::size_t) noexcept
 
 namespace {
 
-// Read by the fault handler, so with no lock: a slot is free while its size is 0.
+// Read by the fault handler, so with no lock: a slot is free while its size is 0. The slots are in blocks; a block is
+// added when all are taken and is never given back (the handler may be reading it), so the table is as large as the
+// most ranges there were at one time.
 struct Range
 {
     std::atomic<std::uintptr_t> base{0};
     std::atomic<std::size_t> bytes{0};
 };
-constexpr std::size_t kRanges = 4096;
-Range gCodeRanges[kRanges];
-Range gMemoryRanges[kRanges];
+constexpr std::size_t kBlockRanges = 1024;
+struct RangeBlock
+{
+    Range slots[kBlockRanges];
+    std::atomic<RangeBlock*> next{nullptr};
+    std::size_t used = 0;  ///< with the lock
+};
+RangeBlock gCodeRanges, gMemoryRanges;
 std::atomic_flag gRangeLock = ATOMIC_FLAG_INIT;
 void (*gOnFault)(int) = nullptr;
 
-bool inRanges(const Range* ranges, std::uintptr_t at) noexcept
+bool inRanges(const RangeBlock* block, std::uintptr_t at) noexcept
 {
-    for (std::size_t i = 0; i < kRanges; ++i) {
-        const std::size_t bytes = ranges[i].bytes.load(std::memory_order_acquire);
-        if (bytes && at - ranges[i].base.load(std::memory_order_relaxed) < bytes)
-            return true;
+    for (; block; block = block->next.load(std::memory_order_acquire)) {
+        for (std::size_t i = 0; i < kBlockRanges; ++i) {
+            const std::size_t bytes = block->slots[i].bytes.load(std::memory_order_acquire);
+            if (bytes && at - block->slots[i].base.load(std::memory_order_relaxed) < bytes)
+                return true;
+        }
     }
     return false;
 }
 
 bool isWasmFault(std::uintptr_t pc, std::uintptr_t address) noexcept
 {
-    return inRanges(gCodeRanges, pc) && inRanges(gMemoryRanges, address);
+    return inRanges(&gCodeRanges, pc) && inRanges(&gMemoryRanges, address);
 }
 
 #if !defined(_WIN32)
@@ -427,30 +437,55 @@ bool installFaultHandler(void (*onFault)(int)) noexcept
 
 bool faultRangeAdd(bool code, const void* base, std::size_t bytes) noexcept
 {
-    Range* ranges = code ? gCodeRanges : gMemoryRanges;
-    while (gRangeLock.test_and_set(std::memory_order_acquire)) {
-    }
-    bool added = false;
-    for (std::size_t i = 0; i < kRanges && !added; ++i) {
-        if (ranges[i].bytes.load(std::memory_order_relaxed) == 0) {
-            ranges[i].base.store(std::uintptr_t(base), std::memory_order_relaxed);
-            ranges[i].bytes.store(bytes, std::memory_order_release);
-            added = true;
+    RangeBlock* const first = code ? &gCodeRanges : &gMemoryRanges;
+    RangeBlock* spare = nullptr;
+    for (;;) {
+        while (gRangeLock.test_and_set(std::memory_order_acquire)) {
         }
+        RangeBlock* last = first;
+        for (RangeBlock* block = first; block; block = block->next.load(std::memory_order_relaxed)) {
+            last = block;
+            if (block->used == kBlockRanges)
+                continue;
+            for (std::size_t i = 0; i < kBlockRanges; ++i) {
+                if (block->slots[i].bytes.load(std::memory_order_relaxed) == 0) {
+                    block->slots[i].base.store(std::uintptr_t(base), std::memory_order_relaxed);
+                    block->slots[i].bytes.store(bytes, std::memory_order_release);
+                    ++block->used;
+                    gRangeLock.clear(std::memory_order_release);
+                    delete spare;
+                    return true;
+                }
+            }
+        }
+        if (spare) {
+            last->next.store(spare, std::memory_order_release);
+            spare = nullptr;
+            gRangeLock.clear(std::memory_order_release);
+            continue;
+        }
+        // Every slot is taken: one more block, made with the lock not held.
+        gRangeLock.clear(std::memory_order_release);
+        spare = new (std::nothrow) RangeBlock();
+        if (!spare)
+            return false;
     }
-    gRangeLock.clear(std::memory_order_release);
-    return added;
 }
 
 void faultRangeRemove(bool code, const void* base) noexcept
 {
-    Range* ranges = code ? gCodeRanges : gMemoryRanges;
     while (gRangeLock.test_and_set(std::memory_order_acquire)) {
     }
-    for (std::size_t i = 0; i < kRanges; ++i) {
-        if (ranges[i].bytes.load(std::memory_order_relaxed) && ranges[i].base.load(std::memory_order_relaxed) == std::uintptr_t(base)) {
-            ranges[i].bytes.store(0, std::memory_order_release);
-            break;
+    for (RangeBlock* block = code ? &gCodeRanges : &gMemoryRanges; block; block = block->next.load(std::memory_order_relaxed)) {
+        if (!block->used)
+            continue;
+        for (std::size_t i = 0; i < kBlockRanges; ++i) {
+            if (block->slots[i].bytes.load(std::memory_order_relaxed) && block->slots[i].base.load(std::memory_order_relaxed) == std::uintptr_t(base)) {
+                block->slots[i].bytes.store(0, std::memory_order_release);
+                --block->used;
+                gRangeLock.clear(std::memory_order_release);
+                return;
+            }
         }
     }
     gRangeLock.clear(std::memory_order_release);

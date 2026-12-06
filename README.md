@@ -92,7 +92,8 @@ tests/spec/run.sh TESTSUITE_DIR build/spec_runner [--interpreter|--explicit|--ea
 ```
 
 Result on Linux arm64, Linux x86-64 and Windows x86-64, December 2026: 33,777 commands pass in each mode and 19 fail.
-With inlining, the result on Linux x86-64 and Windows x86-64 is the same in each mode, `--no-inline` too; arm64 was not run again. The 19 use features from the
+With inlining, the result on Linux x86-64 and Windows x86-64 is the same in each mode, `--no-inline` too; arm64 was run
+again natively under qemu-user (33,777 and 19). The 19 use features from the
 "Not there" list (binary forms of multiple memories, 64-bit memories, typed references and `v128`).
 
 `tests/fuzz/wasmfuzz.js` makes random valid modules and runs each export natively, with explicit bounds, in the
@@ -108,10 +109,18 @@ node tests/fuzz/wasmfuzz.js build/wasm 200 SEED [OUTDIR]   # a module that disag
 node tests/regress.js build/wasm
 ```
 
+`ctest` runs `tests/lifetime_test.cpp`, natively and in the interpreter: instances that keep each other through a table go
+with the last handle, a table lets go of an instance when its last function leaves it, the host hears of each
+externref a table or a global takes and gives back (`wasm::setExternRefHooks`), and more than 4,096 memories live at
+one time.
+
 `WASM_DUMP_CODE=PREFIX` writes the machine code of each compiled function to `PREFIX.<index>.<offset>.bin`.
 
 ## Known limits
 
-- A cycle of instances that import each other's functions is not freed.
+- A host function that holds a handle to an instance that imports it keeps both: the library does not see into the
+  host's function. (Instances that keep each other through tables, globals and imports are freed together.)
+- A reference that only running code holds is not counted: the instance of a function that a table let go of goes at
+  the next call into WebAssembly on that thread, and a bare funcref the host took from a table is good until then.
 - One thread runs the code of an instance at a time. A `Module` can go to more than one thread.
 - The code of one module is at most 120 MiB.

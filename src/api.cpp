@@ -70,22 +70,25 @@ struct Access
             return nullptr;
         std::shared_ptr<Function> f(new Function());
         f->ref_ = ref;
-        if (ref->host)
-            f->owner_ = ref->instance->hostSelf.lock();
-        else
-            f->owner_ = ref->instance->self.lock();
+        f->owner_ = nodeToken(ref->instance->node);
         return f;
     }
     static std::shared_ptr<Instance> instance(std::shared_ptr<Module> module)
     {
-        std::shared_ptr<Instance> i(new Instance());
-        i->module_ = std::move(module);
-        const ModuleData& m = *i->module_->data();
-        i->data_ = InstanceData::create(m.globals.size() - m.numImportedGlobals);
-        i->data_->self = i;
-        return i;
+        std::unique_ptr<Instance> made(new Instance());
+        made->module_ = std::move(module);
+        const ModuleData& m = *made->module_->data();
+        made->data_ = InstanceData::create(m.globals.size() - m.numImportedGlobals);
+        LifeNode& node = made->data_->node;
+        node.kind = LifeNode::Kind::Instance;
+        node.object = made.release();  // (the token's from here: it ends the instance if it cannot be made)
+        return std::static_pointer_cast<Instance>(nodeToken(node));
     }
 };
+
+static LifeNode& nodeOf(MemoryData* m) { return m->owner ? m->owner->node : m->node; }
+static LifeNode& nodeOf(TableData* t) { return t->owner ? t->owner->node : t->node; }
+static LifeNode& nodeOf(GlobalData* g) { return g->owner ? g->owner->node : g->node; }
 
 }  // namespace detail
 
@@ -99,6 +102,7 @@ void configure(const Config& c)
         throw std::logic_error("wasm::configure after a module was compiled");
     detail::gConfig = c;
 }
+void setExternRefHooks(const ExternRefHooks& hooks) noexcept { detail::gExternHooks = hooks; }
 const char* backendName() noexcept
 {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -170,8 +174,10 @@ std::shared_ptr<Memory> Memory::create(const MemoryType& type)
 {
     if (type.limits.min > 65536 || (type.limits.hasMax && (type.limits.max > 65536 || type.limits.max < type.limits.min)))
         throw Error(Error::Kind::Range, "bad memory limits");
-    auto data = std::make_shared<detail::MemoryData>(type);
-    return Access::memory(data.get(), data);
+    auto* data = new detail::MemoryData(type);
+    data->node.kind = detail::LifeNode::Kind::Memory;
+    data->node.object = data;
+    return Access::memory(data, detail::nodeToken(data->node));
 }
 MemoryType Memory::type() const noexcept
 {
@@ -196,12 +202,15 @@ std::shared_ptr<Table> Table::create(const TableType& type, Val init)
 {
     if (type.limits.hasMax && type.limits.max < type.limits.min)
         throw Error(Error::Kind::Range, "bad table limits");
-    auto data = std::make_shared<detail::TableData>(type);
+    auto* data = new detail::TableData(type);
+    data->node.kind = detail::LifeNode::Kind::Table;
+    data->node.object = data;
+    std::shared_ptr<void> token = detail::nodeToken(data->node);
     if (init.ref) {
-        data->noteRef(init.ref);
+        data->hold(init.ref, data->size);
         std::fill(data->storage.begin(), data->storage.end(), init.ref);
     }
-    return Access::table(data.get(), data);
+    return Access::table(data, std::move(token));
 }
 TableType Table::type() const noexcept
 {
@@ -232,26 +241,16 @@ std::int64_t Table::grow(std::uint32_t delta, Val init) { return data_->grow(del
 Global::Global() = default;
 Global::~Global() = default;
 
-namespace {
-void keepRef(detail::GlobalData& g, void* ref)
-{
-    if (g.type.type != ValType::FuncRef || !ref)
-        return;
-    detail::FuncRef* f = static_cast<detail::FuncRef*>(ref);
-    if (f->instance == g.owner)
-        return;
-    g.keep = f->host ? std::shared_ptr<void>(f->instance->hostSelf.lock()) : std::shared_ptr<void>(f->instance->self.lock());
-}
-}  // namespace
-
 std::shared_ptr<Global> Global::create(const GlobalType& type, Val value)
 {
-    auto data = std::make_shared<detail::GlobalData>();
+    auto* data = new detail::GlobalData();
     data->type = type;
     data->cell = &data->own;
-    data->own = value;
-    keepRef(*data, isRef(type.type) ? value.ref : nullptr);
-    return Access::global(data.get(), data);
+    data->node.kind = detail::LifeNode::Kind::Global;
+    data->node.object = data;
+    std::shared_ptr<void> token = detail::nodeToken(data->node);
+    detail::globalAssign(*data, value);
+    return Access::global(data, std::move(token));
 }
 GlobalType Global::type() const noexcept { return data_->type; }
 Val Global::get() const noexcept { return *data_->cell; }
@@ -259,8 +258,7 @@ void Global::set(Val value)
 {
     if (!data_->type.isMutable)
         throw std::logic_error("wasm::Global::set of an immutable global");
-    keepRef(*data_, isRef(data_->type.type) ? value.ref : nullptr);
-    *data_->cell = value;
+    detail::globalAssign(*data_, value);
 }
 
 // --------------------------------------------------------------- function ---
@@ -270,11 +268,13 @@ Function::~Function() = default;
 
 std::shared_ptr<Function> Function::create(const FuncType& type, HostFunction fn)
 {
-    auto host = std::make_shared<detail::InstanceData>();
+    detail::InstanceData* host = detail::InstanceData::create(0);
+    host->node.kind = detail::LifeNode::Kind::Host;
+    host->node.object = host;
+    const std::shared_ptr<void> token = detail::nodeToken(host->node);  // (it ends the function if what follows fails)
     host->hostFn = std::move(fn);
     host->hostType = type;
-    host->hostSelf = host;
-    host->hostRef.instance = host.get();
+    host->hostRef.instance = host;
     host->hostRef.typeId = detail::internType(type);
     host->hostRef.type = &host->hostType;
     host->hostRef.host = &host->hostFn;
@@ -345,7 +345,9 @@ std::shared_ptr<Instance> Instance::create(std::shared_ptr<Module> module, const
     std::shared_ptr<Instance> instance = Access::instance(module);
     detail::InstanceData& d = *instance->data_;
     d.module = &m;
-    d.imports = imports;
+    d.importedGlobals.resize(m.numImportedGlobals);
+    std::vector<detail::LifeNode*> deps;
+    deps.reserve(imports.size());
 
     d.funcPtrs.resize(m.numFuncs());
     d.tablePtrs.resize(m.tables.size());
@@ -363,6 +365,7 @@ std::shared_ptr<Instance> Instance::create(std::shared_ptr<Module> module, const
                 if (e.function->type() != want.type.function)
                     detail::linkError(importName(want) + ": incompatible import type (signature)");
                 d.funcPtrs[decl.index] = static_cast<detail::FuncRef*>(e.function->ref());
+                deps.push_back(&d.funcPtrs[decl.index]->instance->node);
                 break;
             case ExternKind::Table: {
                 if (!e.table)
@@ -372,6 +375,7 @@ std::shared_ptr<Instance> Instance::create(std::shared_ptr<Module> module, const
                     detail::linkError(importName(want) + ": incompatible import type (element)");
                 checkLimits(want.type.table.limits, t->size, t->hasMax, t->max, want);
                 d.tablePtrs[decl.index] = t;
+                deps.push_back(&nodeOf(t));
                 break;
             }
             case ExternKind::Memory: {
@@ -380,6 +384,7 @@ std::shared_ptr<Instance> Instance::create(std::shared_ptr<Module> module, const
                 detail::MemoryData* mem = e.memory->data_ptr();
                 checkLimits(want.type.memory.limits, mem->pages, mem->hasMax, mem->maxPages, want);
                 d.memory = mem;
+                deps.push_back(&nodeOf(mem));
                 break;
             }
             case ExternKind::Global: {
@@ -389,10 +394,17 @@ std::shared_ptr<Instance> Instance::create(std::shared_ptr<Module> module, const
                 if (g->type.type != want.type.global.type || g->type.isMutable != want.type.global.isMutable)
                     detail::linkError(importName(want) + ": incompatible import type (global)");
                 d.globalCells[decl.index] = g->cell;
+                d.importedGlobals[decl.index] = g;
+                deps.push_back(&nodeOf(g));
                 break;
             }
         }
     }
+    // The instance keeps what it imports (each node once).
+    std::sort(deps.begin(), deps.end());
+    deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
+    for (detail::LifeNode* to : deps)
+        detail::nodeDep(d.node, *to);
 
     // The instance's own objects.
     d.ownFuncs.resize(m.bodies.size());
@@ -416,6 +428,7 @@ std::shared_ptr<Instance> Instance::create(std::shared_ptr<Module> module, const
     d.table0 = d.tablePtrs.empty() ? nullptr : d.tablePtrs[0];
     if (!d.memory && !m.memories.empty()) {
         d.ownMemory = std::make_unique<detail::MemoryData>(m.memories[0]);
+        d.ownMemory->owner = &d;
         d.memory = d.ownMemory.get();
     }
     if (d.memory) {
@@ -431,8 +444,7 @@ std::shared_ptr<Instance> Instance::create(std::shared_ptr<Module> module, const
         g.owner = &d;
         g.cell = d.ownCells() + (i - m.numImportedGlobals);
         d.globalCells[i] = g.cell;
-        *g.cell = detail::evalConst(d, m.globals[i].init);
-        keepRef(g, isRef(g.type.type) ? g.cell->ref : nullptr);
+        detail::globalAssign(g, detail::evalConst(d, m.globals[i].init));
     }
     d.droppedElems.assign(m.elems.size(), false);
     d.droppedDatas.assign(m.datas.size(), false);
@@ -470,27 +482,16 @@ Extern Instance::exported(std::string_view name)
             continue;
         switch (e.kind) {
             case ExternKind::Function: return Extern(Access::function(data_->funcs[e.index]));
-            case ExternKind::Table:
-                if (e.index < m.numImportedTables) {
-                    for (std::size_t i = 0; i < m.imports.size(); ++i)
-                        if (m.imports[i].kind == ExternKind::Table && m.imports[i].index == e.index)
-                            return data_->imports[i];
-                }
-                return Extern(Access::table(data_->tables[e.index], shared_from_this()));
-            case ExternKind::Memory:
-                if (m.numImportedMemories) {
-                    for (std::size_t i = 0; i < m.imports.size(); ++i)
-                        if (m.imports[i].kind == ExternKind::Memory)
-                            return data_->imports[i];
-                }
-                return Extern(Access::memory(data_->memory, shared_from_this()));
-            case ExternKind::Global:
-                if (e.index < m.numImportedGlobals) {
-                    for (std::size_t i = 0; i < m.imports.size(); ++i)
-                        if (m.imports[i].kind == ExternKind::Global && m.imports[i].index == e.index)
-                            return data_->imports[i];
-                }
-                return Extern(Access::global(&data_->ownGlobals[e.index - m.numImportedGlobals], shared_from_this()));
+            case ExternKind::Table: {
+                detail::TableData* t = data_->tables[e.index];
+                return Extern(Access::table(t, detail::nodeToken(nodeOf(t))));
+            }
+            case ExternKind::Memory: return Extern(Access::memory(data_->memory, detail::nodeToken(nodeOf(data_->memory))));
+            case ExternKind::Global: {
+                detail::GlobalData* g = e.index < m.numImportedGlobals ? data_->importedGlobals[e.index]
+                                                                      : &data_->ownGlobals[e.index - m.numImportedGlobals];
+                return Extern(Access::global(g, detail::nodeToken(nodeOf(g))));
+            }
         }
     }
     return Extern();

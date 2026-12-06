@@ -61,6 +61,7 @@ enum Op : std::uint16_t
     OpTableGrow,          ///< a: initial value; b: delta; imm: table
     OpTableSize,          ///< imm: table
     OpTableFill,          ///< a, b, c: index, value, count; imm: table
+    OpGlobalSetRef,       ///< a: value; imm: global index (a global that holds a reference: the store is counted)
 };
 
 #define WASM_OP_ENUM(name, a, b, r) Op##name,

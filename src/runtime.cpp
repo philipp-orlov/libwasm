@@ -26,6 +26,8 @@ void linkError(const std::string& message)
 
 ThreadState::~ThreadState()
 {
+    if (!pending.empty())
+        nodeSettle(*this);
     delete[] interpStack;
 }
 
@@ -123,14 +125,9 @@ std::int64_t MemoryData::grow(std::uint32_t delta)
 
 namespace {
 constexpr std::uint32_t kMaxTableElements = 10000000;
-
-std::shared_ptr<void> ownerOf(FuncRef* ref)
-{
-    if (ref->host)
-        return ref->instance->hostSelf.lock();
-    return ref->instance->self.lock();
-}
 }  // namespace
+
+ExternRefHooks gExternHooks;
 
 TableData::TableData(const TableType& t)
 {
@@ -144,20 +141,54 @@ TableData::TableData(const TableType& t)
     size = std::uint32_t(storage.size());
 }
 
-void TableData::noteRef(void* value)
+TableData::~TableData()
 {
-    if (!value || type != ValType::FuncRef)
+    // (The functions it held are not counted down: a table goes with its node, and the node's edges with it.)
+    if (type != ValType::FuncRef && gExternHooks.release)
+        for (void* v : storage)
+            if (v)
+                gExternHooks.release(v, 1);
+}
+
+bool TableData::counted() const noexcept
+{
+    return type == ValType::FuncRef || gExternHooks.retain;
+}
+
+void TableData::hold(void* value, std::uint64_t count)
+{
+    if (!value || !count)
         return;
-    FuncRef* ref = static_cast<FuncRef*>(value);
-    if (ref->instance == owner || !kept.insert(ref->instance).second)
+    if (type == ValType::FuncRef) {
+        InstanceData* of = static_cast<FuncRef*>(value)->instance;
+        if (of != owner)
+            nodeHold(owner ? owner->node : node, of->node, count);
+    } else if (gExternHooks.retain) {
+        gExternHooks.retain(value, std::size_t(count));
+    }
+}
+
+void TableData::drop(void* value, std::uint64_t count) noexcept
+{
+    if (!value || !count)
         return;
-    keep.push_back(ownerOf(ref));
+    if (type == ValType::FuncRef) {
+        InstanceData* of = static_cast<FuncRef*>(value)->instance;
+        if (of != owner)
+            nodeDrop(owner ? owner->node : node, of->node, count);
+    } else if (gExternHooks.release) {
+        gExternHooks.release(value, std::size_t(count));
+    }
 }
 
 void TableData::set(std::uint32_t index, void* value)
 {
-    noteRef(value);
+    void* const old = elems[index];
+    if (old == value)
+        return;
+    hold(value, 1);
     elems[index] = value;
+    drop(old, 1);
 }
 
 std::int64_t TableData::grow(std::uint32_t delta, void* init)
@@ -165,8 +196,13 @@ std::int64_t TableData::grow(std::uint32_t delta, void* init)
     const std::uint64_t now = size;
     if (now + delta > max || now + delta > kMaxTableElements)
         return -1;
-    noteRef(init);
-    storage.resize(std::size_t(now + delta), init);
+    hold(init, delta);
+    try {
+        storage.resize(std::size_t(now + delta), init);
+    } catch (...) {
+        drop(init, delta);
+        throw;
+    }
     elems = storage.data();
     size = std::uint32_t(storage.size());
     return std::int64_t(now);
@@ -195,6 +231,46 @@ InstanceData::~InstanceData()
     if (memory) {
         auto& users = memory->users;
         users.erase(std::remove(users.begin(), users.end(), this), users.end());
+    }
+    for (GlobalData& g : ownGlobals)
+        globalRelease(g);
+}
+
+void globalAssign(GlobalData& g, Val value)
+{
+    if (!isRef(g.type.type)) {
+        *g.cell = value;
+        return;
+    }
+    void* const old = g.cell->ref;
+    void* const now = value.ref;
+    if (old == now)
+        return;
+    LifeNode& node = g.owner ? g.owner->node : g.node;
+    if (g.type.type == ValType::FuncRef) {
+        InstanceData* of = now ? static_cast<FuncRef*>(now)->instance : nullptr;
+        if (of && of != g.owner)
+            nodeHold(node, of->node, 1);
+        g.cell->u64 = 0;
+        g.cell->ref = now;
+        of = old ? static_cast<FuncRef*>(old)->instance : nullptr;
+        if (of && of != g.owner)
+            nodeDrop(node, of->node, 1);
+        return;
+    }
+    if (now && gExternHooks.retain)
+        gExternHooks.retain(now, 1);
+    g.cell->u64 = 0;
+    g.cell->ref = now;
+    if (old && gExternHooks.release)
+        gExternHooks.release(old, 1);
+}
+
+void globalRelease(GlobalData& g) noexcept
+{
+    if (g.type.type == ValType::ExternRef && g.cell && g.cell->ref && gExternHooks.release) {
+        gExternHooks.release(g.cell->ref, 1);
+        g.cell->ref = nullptr;
     }
 }
 
@@ -293,9 +369,13 @@ void rtTableCopy(InstanceData* inst, std::uint32_t dstTable, std::uint32_t srcTa
     TableData* s = inst->tables[srcTable];
     if (std::uint64_t(src) + n > s->size || std::uint64_t(dst) + n > d->size)
         trap(Trap::TableOutOfBounds);
-    if (d != s)
+    if (d->counted()) {
+        // What comes is held before what goes is let go of (the two ranges may share elements).
         for (std::uint32_t i = 0; i < n; ++i)
-            d->noteRef(s->elems[src + i]);
+            d->hold(s->elems[src + i], 1);
+        for (std::uint32_t i = 0; i < n; ++i)
+            d->drop(d->elems[dst + i], 1);
+    }
     if (n)
         std::memmove(d->elems + dst, s->elems + src, std::size_t(n) * sizeof(void*));
 }
@@ -310,7 +390,11 @@ void rtTableFill(InstanceData* inst, std::uint32_t table, std::uint32_t index, v
     TableData* t = inst->tables[table];
     if (std::uint64_t(index) + n > t->size)
         trap(Trap::TableOutOfBounds);
-    t->noteRef(value);
+    if (t->counted()) {
+        t->hold(value, n);
+        for (std::uint32_t i = 0; i < n; ++i)
+            t->drop(t->elems[index + i], 1);
+    }
     std::fill(t->elems + index, t->elems + index + n, value);
 }
 
@@ -328,6 +412,16 @@ void rtTableSet(InstanceData* inst, std::uint32_t table, std::uint32_t index, vo
     if (index >= t->size)
         trap(Trap::TableOutOfBounds);
     t->set(index, value);
+}
+
+void rtGlobalSetRef(InstanceData* inst, std::uint32_t global, void* value)
+{
+    const std::uint32_t imported = inst->module->numImportedGlobals;
+    GlobalData* g = global < imported ? inst->importedGlobals[global] : &inst->ownGlobals[global - imported];
+    Val v;
+    v.u64 = 0;
+    v.ref = value;
+    globalAssign(*g, v);
 }
 
 // ------------------------------------------------------------------ calls ---
@@ -368,6 +462,8 @@ void invoke(FuncRef* f, Val* slots)
     // keeps it). The lowest address of the stack is asked for once a thread: glibc's question is a system call.
     void* limit = ts.stackLimit;
     if (!limit) {
+        if (!ts.pending.empty())
+            nodeSettle(ts);
         char* l = WASM_STACK_HERE() - config().maxStack;
         if (!ts.stackLowKnown) {
             ts.stackLow = static_cast<char*>(stackLowest());

@@ -10,7 +10,9 @@
 //     instance->exportedFunction("add")->call(args, &result);
 //
 // Objects are held by std::shared_ptr. An object that an instance defines (a memory, a table, a global, a function) keeps
-// that instance alive while a handle to it exists.
+// that instance alive while a handle to it exists. An instance keeps what it imports, and a table or a global keeps the
+// instance of each function it holds, for as long as it holds it; instances that only keep each other go together when
+// the last handle to any of them does.
 #pragma once
 
 #include <cstddef>
@@ -213,6 +215,18 @@ const Config& config() noexcept;
 void configure(const Config& config);
 /// "arm64", "x86-64" or "interpreter": what runs code in this process.
 const char* backendName() noexcept;
+
+/// The host's count of the tables and globals that hold a reference of its own (an externref). `retain` is called when
+/// `count` more of them hold `ref`, `release` when `count` fewer do, on the thread that changed them; a null reference
+/// is not counted. A reference that only running code holds (a parameter, a local, a result) is not counted either:
+/// the host keeps it good until the outermost call into WebAssembly on its thread has returned. Process-wide; set
+/// them before a table or a global holds an externref.
+struct ExternRefHooks
+{
+    void (*retain)(void* ref, std::size_t count) = nullptr;
+    void (*release)(void* ref, std::size_t count) = nullptr;
+};
+void setExternRefHooks(const ExternRefHooks& hooks) noexcept;
 
 // --------------------------------------------------------------- module ---
 

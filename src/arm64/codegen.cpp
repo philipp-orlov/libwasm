@@ -211,6 +211,7 @@ bool isCallNode(const Graph&, const Node& n)
 {
     switch (n.op) {
         case OpCall: case OpCallIndirect: case OpMemoryGrow: case OpTableGet: case OpTableSet: case OpMemoryInit: case OpDataDrop:
+        case OpGlobalSetRef:
         case OpMemoryCopy: case OpMemoryFill: case OpTableInit: case OpElemDrop: case OpTableCopy: case OpTableGrow:
         case OpTableFill:
             return true;
@@ -1085,6 +1086,9 @@ struct Emitter
                 helper(reinterpret_cast<const void*>(&rtTableSet),
                        {{HelperArg::Inst, 0}, {HelperArg::Imm, n.imm}, {HelperArg::Value, n.a}, {HelperArg::Value, n.b}}, 0);
                 return;
+            case OpGlobalSetRef:
+                helper(reinterpret_cast<const void*>(&rtGlobalSetRef), {{HelperArg::Inst, 0}, {HelperArg::Imm, n.imm}, {HelperArg::Value, n.a}}, 0);
+                return;
             case OpMemorySize: {
                 const int rd = defGp(id);
                 as.ldr(true, rd, kInst, kInstMemSize);
@@ -1785,8 +1789,8 @@ bool jitInitModule(const ModuleData& m, CodeData& code)
         w[2] = 0x14000000u | (std::uint32_t(delta) & 0x03FFFFFFu);
     }
     flushCode(code.region.rx, stubs);
-    faultRangeAdd(true, code.region.rx, code.region.bytes);
-    return true;
+    // (A fault in code that is not in the table is not a trap: with no room for the entry the module is not made.)
+    return faultRangeAdd(true, code.region.rx, code.region.bytes);
 }
 
 void jitCompile(const ModuleData& m, std::uint32_t index)
@@ -1890,9 +1894,10 @@ void jitInvoke(FuncRef* f, Val* slots)
     const bool outer = !ts.activation;
     void* const limitBefore = ts.stackLimit;
     if (outer) {
+        if (!ts.pending.empty())
+            nodeSettle(ts);
         // What native frames may use of this thread's stack; the rest is for the functions of the host and the runtime.
-        char here;
-        char* limit = &here - gConfig.maxStack;
+        char* limit = WASM_STACK_HERE() - gConfig.maxStack;
         if (!ts.stackLowKnown) {
             ts.stackLow = static_cast<char*>(stackLowest());
             ts.stackLowKnown = true;

@@ -955,7 +955,7 @@ struct Builder
                 }
                 case 0x24: {
                     const std::uint32_t x = readU32(p);
-                    add(OpGlobalSet, 0, pop(), 0, 0, x);
+                    add(isRef(m.globals[x].type.type) ? OpGlobalSetRef : OpGlobalSet, 0, pop(), 0, 0, x);
                     break;
                 }
                 case 0x25: {

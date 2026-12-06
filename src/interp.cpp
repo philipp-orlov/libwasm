@@ -308,6 +308,7 @@ void run(InstanceData* inst, const IFunc* f, Val* fp)
             case OpSelect: d = fp[i->imm].u32 ? a : b; break;
             case OpGlobalGet: d = *inst->globalPtrs[i->imm]; break;
             case OpGlobalSet: *inst->globalPtrs[i->imm] = a; break;
+            case OpGlobalSetRef: rtGlobalSetRef(inst, std::uint32_t(i->imm), a.ref); break;
             case OpTableGet: d.u64 = 0; d.ref = rtTableGet(inst, std::uint32_t(i->imm), a.u32); break;
             case OpTableSet: rtTableSet(inst, std::uint32_t(i->imm), a.u32, b.ref); break;
             case 0x28: d.u64 = load<std::uint32_t>(inst, a.u32, i->imm); break;

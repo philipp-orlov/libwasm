@@ -11,7 +11,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "module.hpp"
@@ -22,6 +22,45 @@ namespace detail {
 
 struct InstanceData;
 struct IFunc;
+struct ThreadState;
+
+/// What lives and dies as one: an instance with all it defines, a host function, or a memory, a table or a global that
+/// the host made. A node lives while a handle of the host's holds its token, or while a node that lives refers to it:
+/// an instance to what it imports, a table or a global to the instance of a function it holds. Nodes that only refer
+/// to each other go together (lifetime.cpp). Everything here but `kind` and `object` is read and written under one lock.
+struct LifeNode
+{
+    enum class Kind : std::uint8_t
+    {
+        Instance,  ///< object: the Instance
+        Host,      ///< object: the InstanceData of a host function
+        Memory,
+        Table,
+        Global,
+    };
+    Kind kind = Kind::Instance;
+    bool dead = false;
+    bool live = false;               ///< of one search
+    void* object = nullptr;
+    std::weak_ptr<void> token;       ///< what the host's handles share
+    std::uint32_t tokens = 0;
+    std::uint32_t inEdges = 0;       ///< the nodes that refer to this one (an import and a reference from one node: two)
+    std::uint32_t trial = 0;         ///< of one search: `inEdges` less the edges from the nodes the search found
+    std::uint32_t epoch = 0;         ///< the search that last came here
+    ThreadState* pendingIn = nullptr;  ///< the thread that looks at this node when no WebAssembly runs on it
+    std::vector<LifeNode*> deps;         ///< an instance's imports, each node once
+    std::vector<std::pair<LifeNode*, std::uint64_t>> refs;  ///< the nodes of the functions in its tables and globals: how many places
+};
+
+/// The token of `n` for a handle: `n` lives while one is held. `n` must be alive.
+std::shared_ptr<void> nodeToken(LifeNode& n);
+/// `from` imports from `to`: once for each pair, when `from` is made.
+void nodeDep(LifeNode& from, LifeNode& to);
+/// `count` more places of `from` hold a function of `to`, or `count` fewer.
+void nodeHold(LifeNode& from, LifeNode& to, std::uint64_t count);
+void nodeDrop(LifeNode& from, LifeNode& to, std::uint64_t count) noexcept;
+/// Looks at the nodes that lost a reference while WebAssembly ran on this thread.
+void nodeSettle(ThreadState& ts) noexcept;
 
 struct MemoryData
 {
@@ -33,6 +72,8 @@ struct MemoryData
     std::size_t reserved = 0;  ///< bytes of address space
     std::vector<InstanceData*> users;  ///< instances that keep a copy of `size`
     std::function<void()> onGrow;
+    InstanceData* owner = nullptr;  ///< the instance that defines it, or null
+    LifeNode node;                      ///< of a memory with no owner
 
     explicit MemoryData(const MemoryType& type);
     ~MemoryData();
@@ -62,14 +103,21 @@ struct TableData
     bool hasMax = false;
     InstanceData* owner = nullptr;  ///< the instance that defines it, or null
     std::vector<void*> storage;
-    std::unordered_set<void*> kept;
-    std::vector<std::shared_ptr<void>> keep;  ///< the owners of functions of other instances stored here
+    LifeNode node;                      ///< of a table with no owner
 
     explicit TableData(const TableType& type);
+    ~TableData();
+    TableData(const TableData&) = delete;
+    TableData& operator=(const TableData&) = delete;
     std::int64_t grow(std::uint32_t delta, void* init);
-    /// Stores with the bookkeeping that keeps a function of another instance alive.
+    /// Stores, and counts what the table holds: a function of another instance keeps that instance, and the host
+    /// hears of each externref that comes and goes.
     void set(std::uint32_t index, void* value);
-    void noteRef(void* value);
+    /// `count` more elements hold `value`, or `count` fewer (the callers store the elements themselves).
+    void hold(void* value, std::uint64_t count);
+    void drop(void* value, std::uint64_t count) noexcept;
+    /// Whether anything is counted for this table's elements.
+    bool counted() const noexcept;
 };
 
 struct GlobalData
@@ -78,9 +126,12 @@ struct GlobalData
     Val own;
     GlobalType type;
     InstanceData* owner = nullptr;
-    std::shared_ptr<void> keep;
+    LifeNode node;                      ///< of a global with no owner
     GlobalData() { own.u64 = 0; }
 };
+/// Writes a global, counting a reference as a table does. `globalRelease` lets go of what a global holds at its end.
+void globalAssign(GlobalData& g, Val value);
+void globalRelease(GlobalData& g) noexcept;
 
 /// A host function as native code and the interpreter see it: the head of an InstanceData (so that a call can
 /// switch to it as to an instance), then the function.
@@ -106,6 +157,7 @@ struct ThreadState
     bool inNative = false;       ///< compiled code is running: a trap unwinds to the activation, with no C++ exception
     char* stackLow = nullptr;    ///< the lowest address of this thread's stack, asked for once
     bool stackLowKnown = false;
+    std::vector<LifeNode*> pending;  ///< nodes to look at when no WebAssembly runs here (nodeSettle)
     ~ThreadState();
 };
 /// An address in the calling function's frame on the machine stack. (Not the address of a local: under AddressSanitizer
@@ -150,8 +202,8 @@ struct InstanceData : InstanceHead
 {
     const ModuleData* module = nullptr;
     MemoryData* memory = nullptr;
-    std::weak_ptr<Instance> self;
-    std::vector<Extern> imports;                       ///< kept alive
+    LifeNode node;
+    std::vector<GlobalData*> importedGlobals;
     std::unique_ptr<MemoryData> ownMemory;
     std::vector<std::unique_ptr<TableData>> ownTables;
     std::vector<TableData*> tablePtrs;
@@ -163,7 +215,6 @@ struct InstanceData : InstanceHead
     HostFunction hostFn;                               ///< of a HostData
     FuncRef hostRef;
     FuncType hostType;
-    std::weak_ptr<void> hostSelf;
 
     ~InstanceData();
     /// An instance with room behind it for `globals` values: native code reads a module's own global at a fixed
@@ -212,6 +263,8 @@ WASM_JIT_ABI std::int32_t rtTableGrow(InstanceData* inst, std::uint32_t table, v
 WASM_JIT_ABI void rtTableFill(InstanceData* inst, std::uint32_t table, std::uint32_t index, void* value, std::uint32_t n);
 WASM_JIT_ABI void* rtTableGet(InstanceData* inst, std::uint32_t table, std::uint32_t index);
 WASM_JIT_ABI void rtTableSet(InstanceData* inst, std::uint32_t table, std::uint32_t index, void* value);
+/// global.set of a global that holds a reference.
+WASM_JIT_ABI void rtGlobalSetRef(InstanceData* inst, std::uint32_t global, void* value);
 
 // ---- the compiled code of a module ----
 /// The bytes of a function's stub: arm64 three instructions; x86-64 a mov and a jmp, 16 so that the jmp that replaces
@@ -240,6 +293,7 @@ struct CodeData
 extern int gNativeCode;
 /// What configure set (api.cpp). (wasm::config() is a call into api.cpp; an entry from the host reads it every time.)
 extern Config gConfig;
+extern ExternRefHooks gExternHooks;
 bool nativeCodeSlow() noexcept;
 inline bool nativeCode() noexcept { return gNativeCode ? gNativeCode > 0 : nativeCodeSlow(); }
 bool guardedMemory() noexcept;

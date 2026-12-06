@@ -42,6 +42,7 @@ set(WASM_SOURCES
     src/build.cpp
     src/regalloc.cpp
     src/interp.cpp
+    src/lifetime.cpp
     src/runtime.cpp
     src/platform.cpp
     src/arm64/codegen.cpp
@@ -70,4 +71,9 @@ if(WASM_BUILD_TESTS AND CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     add_executable(spec_runner tests/spec_runner.cpp)
     target_link_libraries(spec_runner PRIVATE wasm::wasm)
     core_target_defaults(spec_runner)
+    add_executable(lifetime_test tests/lifetime_test.cpp)
+    target_link_libraries(lifetime_test PRIVATE wasm::wasm)
+    core_target_defaults(lifetime_test)
+    add_test(NAME wasm.lifetime COMMAND lifetime_test)
+    add_test(NAME wasm.lifetime.interpreter COMMAND lifetime_test --interpreter)
 endif()
