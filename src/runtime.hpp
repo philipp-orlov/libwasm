@@ -118,6 +118,8 @@ struct TableData
     void drop(void* value, std::uint64_t count) noexcept;
     /// Whether anything is counted for this table's elements.
     bool counted() const noexcept;
+    /// What the host knows the table's life by: its instance's node, or its own.
+    const void* lifeKey() const noexcept;
 };
 
 struct GlobalData

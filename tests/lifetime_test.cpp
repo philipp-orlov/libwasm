@@ -9,6 +9,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -240,12 +241,33 @@ void cycles()
 }
 
 std::map<void*, long> gHeld;
+std::map<std::pair<void*, const void*>, long> gHeldBy;
+std::set<const void*> gEnded;
+const void* gLastHolder = nullptr;
+long gAfterGone = 0;
+bool gHolderWrong = false;
 void externRefs()
 {
     wasm::ExternRefHooks hooks;
-    hooks.retain = [](void* ref, std::size_t n) { gHeld[ref] += long(n); };
-    hooks.release = [](void* ref, std::size_t n) { gHeld[ref] -= long(n); };
+    // (Each count is the holder's too: a release names the key the retain named, and one that comes because the
+    // holder ended comes after the holder's `gone`.)
+    hooks.retain = [](void* ref, std::size_t n, const void* holder) {
+        gHeld[ref] += long(n);
+        gHeldBy[{ref, holder}] += long(n);
+        gLastHolder = holder;
+    };
+    hooks.release = [](void* ref, std::size_t n, const void* holder) {
+        gHeld[ref] -= long(n);
+        gHeldBy[{ref, holder}] -= long(n);
+        if (gHeldBy[{ref, holder}] < 0)
+            gHolderWrong = true;
+        if (gEnded.count(holder))
+            ++gAfterGone;
+    };
     wasm::setExternRefHooks(hooks);
+    wasm::LifeHooks life;
+    life.gone = [](const void* key) { gEnded.insert(key); };
+    wasm::setLifeHooks(life);
     int x = 0, y = 0;
     void* const px = &x;
     void* const py = &y;
@@ -266,7 +288,10 @@ void externRefs()
         CHECK(gHeld[px] == 0);
         CHECK(gHeld[py] == 3);
         auto t = inst->exported("t").table;
+        CHECK(gLastHolder == inst->lifeKey());  // (what an instance defines is held in the instance's name)
+        CHECK(t->lifeKey() == inst->lifeKey());
         t->set(1, wasm::Val::fromRef(px));
+        CHECK(gLastHolder == t->lifeKey());
         CHECK(gHeld[px] == 1);
         CHECK(gHeld[py] == 2);
         CHECK(t->grow(3, wasm::Val::fromRef(px)) == 2);
@@ -276,9 +301,12 @@ void externRefs()
         CHECK(gHeld[py] == 1);
         g->set(wasm::Val::fromRef(px));
         CHECK(gHeld[px] == 5);
+        CHECK(gAfterGone == 0);
     }
     CHECK(gHeld[px] == 0);
     CHECK(gHeld[py] == 0);
+    CHECK(gAfterGone == 6);  // (the five of the table and the global's one)
+    gEnded.clear();
     {
         wasm::TableType tt;
         tt.element = wasm::ValType::ExternRef;
@@ -289,10 +317,17 @@ void externRefs()
         gt.type = wasm::ValType::ExternRef;
         auto g = wasm::Global::create(gt, wasm::Val::fromRef(py));
         CHECK(gHeld[py] == 1);
+        CHECK(gHeldBy[std::make_pair(px, t->lifeKey())] == 4);
+        CHECK(gHeldBy[std::make_pair(py, g->lifeKey())] == 1);
     }
     CHECK(gHeld[px] == 0);
     CHECK(gHeld[py] == 0);
+    CHECK(gAfterGone == 11);
+    CHECK(!gHolderWrong);
+    for (const auto& held : gHeldBy)
+        CHECK(held.second == 0);
     wasm::setExternRefHooks(wasm::ExternRefHooks{});
+    wasm::setLifeHooks(wasm::LifeHooks{});
 }
 
 /// More memories at one time than one block of the table of ranges holds, each of them still a memory whose end traps.

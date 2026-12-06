@@ -217,14 +217,16 @@ void configure(const Config& config);
 const char* backendName() noexcept;
 
 /// The host's count of the tables and globals that hold a reference of its own (an externref). `retain` is called when
-/// `count` more of them hold `ref`, `release` when `count` fewer do, on the thread that changed them; a null reference
-/// is not counted. A reference that only running code holds (a parameter, a local, a result) is not counted either:
-/// the host keeps it good until the outermost call into WebAssembly on its thread has returned. Process-wide; set
-/// them before a table or a global holds an externref.
+/// `count` more places of `holder` hold `ref`, `release` when `count` fewer do, on the thread that changed them; a null
+/// reference is not counted. `holder` is the `lifeKey()` of the table or the global (see LifeHooks): the instance's
+/// when an instance defines it. A `release` that comes because the holder ended comes after the `gone` of its key. A
+/// reference that only running code holds (a parameter, a local, a result) is not counted: the host keeps it good
+/// until the outermost call into WebAssembly on its thread has returned. Neither may throw. Process-wide; set them
+/// before a table or a global holds an externref.
 struct ExternRefHooks
 {
-    void (*retain)(void* ref, std::size_t count) = nullptr;
-    void (*release)(void* ref, std::size_t count) = nullptr;
+    void (*retain)(void* ref, std::size_t count, const void* holder) = nullptr;
+    void (*release)(void* ref, std::size_t count, const void* holder) = nullptr;
 };
 void setExternRefHooks(const ExternRefHooks& hooks) noexcept;
 

@@ -148,12 +148,17 @@ TableData::~TableData()
     if (type != ValType::FuncRef && gExternHooks.release)
         for (void* v : storage)
             if (v)
-                gExternHooks.release(v, 1);
+                gExternHooks.release(v, 1, lifeKey());
 }
 
 bool TableData::counted() const noexcept
 {
     return type == ValType::FuncRef || gExternHooks.retain;
+}
+
+const void* TableData::lifeKey() const noexcept
+{
+    return owner ? &owner->node : &node;
 }
 
 void TableData::hold(void* value, std::uint64_t count)
@@ -165,7 +170,7 @@ void TableData::hold(void* value, std::uint64_t count)
         if (of != owner)
             nodeHold(owner ? owner->node : node, of->node, count);
     } else if (gExternHooks.retain) {
-        gExternHooks.retain(value, std::size_t(count));
+        gExternHooks.retain(value, std::size_t(count), lifeKey());
     }
 }
 
@@ -178,7 +183,7 @@ void TableData::drop(void* value, std::uint64_t count) noexcept
         if (of != owner)
             nodeDrop(owner ? owner->node : node, of->node, count);
     } else if (gExternHooks.release) {
-        gExternHooks.release(value, std::size_t(count));
+        gExternHooks.release(value, std::size_t(count), lifeKey());
     }
 }
 
@@ -260,17 +265,17 @@ void globalAssign(GlobalData& g, Val value)
         return;
     }
     if (now && gExternHooks.retain)
-        gExternHooks.retain(now, 1);
+        gExternHooks.retain(now, 1, &node);
     g.cell->u64 = 0;
     g.cell->ref = now;
     if (old && gExternHooks.release)
-        gExternHooks.release(old, 1);
+        gExternHooks.release(old, 1, &node);
 }
 
 void globalRelease(GlobalData& g) noexcept
 {
     if (g.type.type == ValType::ExternRef && g.cell && g.cell->ref && gExternHooks.release) {
-        gExternHooks.release(g.cell->ref, 1);
+        gExternHooks.release(g.cell->ref, 1, g.owner ? &g.owner->node : &g.node);
         g.cell->ref = nullptr;
     }
 }
