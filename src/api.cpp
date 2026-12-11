@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The public classes on the runtime's structures.
+#include <algorithm>
 #include <stdexcept>
 
 #include "runtime.hpp"
