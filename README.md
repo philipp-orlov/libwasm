@@ -1,8 +1,8 @@
 # libwasm
 
 A WebAssembly engine to embed in a C++ program. It decodes and validates a binary module, compiles each function to
-machine code at its first call, and runs it. It depends on [libcore](deps/libcore) only. The `WebAssembly` object
-of JavaScript is not here: [pechka](../pechka) builds it on this library and libscript.
+machine code at its first call, and runs it. It depends on [libcore](deps/libcore) only. For a program that also has
+libscript, the target `wasm::js` gives the `WebAssembly` object of JavaScript (see "The JavaScript API").
 
 ```cpp
 #include "wasm/wasm.hpp"
@@ -75,6 +75,25 @@ The x86-64 one calls the runtime's C++ functions with the System V convention, a
 Between WebAssembly functions both use a convention of their own (x86-64: arguments in rdi, rsi, r8-r10 and
 xmm0-xmm7; r14 the instance, r15 the base of memory). The graph (`src/ir.hpp`, `src/build.cpp`) and the register
 allocator (`src/regalloc.hpp`) do not depend on the machine.
+
+## The JavaScript API
+
+`wasm::js` is the `WebAssembly` object of the standard's JavaScript interface for a libscript context:
+`Module`, `Instance`, `Memory`, `Table`, `Global`, the three error classes, `validate`, `compile`, `instantiate`
+and the two streaming forms. CMake makes the target only when the including project adds libscript (the target
+`script::script`) before it adds libwasm. It is `src/js/natives.cpp`, the natives, and `src/js/webassembly.js`, a
+script that makes the object from them (`include/wasm/js.hpp`):
+
+```cpp
+#include "wasm/js.hpp"
+
+global.defineProperty("WebAssembly", wasm::js::makeWebAssembly(ctx), script::PropertyFlags::Hidden);
+```
+
+`makeWebAssembly` compiles the script once in a process; each context after the first loads its image. A host that
+compiles its scripts to images at build time can take `source()` (an expression: a function of the natives that gives
+the object) and `natives(ctx)` apart. pechka and libwebkit use it; their tests (pechka's `tests/js/webassembly.mjs`)
+are its tests.
 
 ## Build and test
 

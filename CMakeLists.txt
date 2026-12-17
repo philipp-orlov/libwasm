@@ -59,6 +59,22 @@ core_target_defaults(wasm)
 find_package(Threads REQUIRED)
 target_link_libraries(wasm PUBLIC Threads::Threads)
 
+# ---- the JavaScript API (optional) ------------------------------------------------------------------------------
+# wasm::js: the WebAssembly object of JavaScript for a libscript context (include/wasm/js.hpp). Made when the including
+# project has libscript (the target script::script) before it adds libwasm.
+if(TARGET script::script)
+    set(WASM_JS_EMBED ${CMAKE_CURRENT_BINARY_DIR}/generated/webassembly_js.cpp)
+    add_custom_command(OUTPUT ${WASM_JS_EMBED}
+        COMMAND ${CMAKE_COMMAND} -DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/src/js/webassembly.js -DOUTPUT=${WASM_JS_EMBED}
+                -DSYMBOL=kWebAssemblyScript -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed.cmake
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/js/webassembly.js ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed.cmake)
+    add_library(wasm_js STATIC src/js/natives.cpp ${WASM_JS_EMBED})
+    add_library(wasm::js ALIAS wasm_js)
+    target_link_libraries(wasm_js PUBLIC wasm::wasm script::script)
+    target_compile_features(wasm_js PUBLIC cxx_std_20)
+    core_target_defaults(wasm_js)
+endif()
+
 if(WASM_BUILD_TOOLS)
     add_executable(wasm_tool tools/wasm_tool.cpp)
     set_target_properties(wasm_tool PROPERTIES OUTPUT_NAME wasm)
