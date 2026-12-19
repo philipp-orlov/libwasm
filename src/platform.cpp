@@ -109,6 +109,16 @@ bool codeRegionCreate(std::size_t bytes, CodeRegion& out) noexcept
     out.committed = 0;
     return true;
 #elif defined(__APPLE__)
+    // One view with MAP_JIT: on Apple silicon each thread sees it either written or run (CodeWrite around each write).
+    // The hardened runtime allows this with the entitlement com.apple.security.cs.allow-jit, and kills a process that
+    // runs code of the two views below.
+    void* const both = mmap(nullptr, bytes, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    if (both != MAP_FAILED) {
+        out.rw = out.rx = static_cast<std::uint8_t*>(both);
+        out.bytes = bytes;
+        out.committed = bytes;
+        return true;
+    }
     // The second view is a remap of the first.
     void* w = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (w == MAP_FAILED)
@@ -201,6 +211,25 @@ bool codeRegionCommit(CodeRegion& region, std::size_t end) noexcept
     return false;  // committed when made
 #endif
 }
+
+#if defined(__APPLE__) && defined(__aarch64__)
+namespace {
+thread_local int codeWrites = 0;  // (nested writes: only the outermost one turns the protection back on)
+}
+CodeWrite::CodeWrite() noexcept
+{
+    if (codeWrites++ == 0)
+        pthread_jit_write_protect_np(0);
+}
+CodeWrite::~CodeWrite()
+{
+    if (--codeWrites == 0)
+        pthread_jit_write_protect_np(1);
+}
+#else
+CodeWrite::CodeWrite() noexcept {}
+CodeWrite::~CodeWrite() {}
+#endif
 
 void flushCode(void* rx, std::size_t bytes) noexcept
 {

@@ -1542,7 +1542,10 @@ void* place(CodeRegion& region, std::size_t& used, Asm& as)
             return nullptr;
         as.code[f.at] |= std::uint32_t(delta) & 0x03FFFFFFu;
     }
-    std::memcpy(region.rw + used, as.code.data(), bytes);
+    {
+        const CodeWrite writing;
+        std::memcpy(region.rw + used, as.code.data(), bytes);
+    }
     flushCode(rx, bytes);
     used += (bytes + 15) & ~std::size_t(15);
     return rx;
@@ -1781,6 +1784,7 @@ bool jitInitModule(const ModuleData& m, CodeData& code)
         return false;
 
     auto* words = reinterpret_cast<std::uint32_t*>(code.region.rw);
+    const CodeWrite writing;
     for (std::size_t i = 0; i < n; ++i) {
         std::uint32_t* w = words + i * kStubWords;
         w[0] = 0x52800000u | std::uint32_t(i & 0xFFFF) << 5 | kS0;               // movz w16, #low
@@ -1877,7 +1881,10 @@ void jitCompile(const ModuleData& m, std::uint32_t index)
         std::uint8_t* stub = static_cast<std::uint8_t*>(code.stub(index));
         const std::intptr_t delta = (static_cast<std::uint8_t*>(entry) - stub) / 4;
         const std::uint32_t b = 0x14000000u | (std::uint32_t(delta) & 0x03FFFFFFu);
-        std::memcpy(code.region.rw + (stub - code.region.rx), &b, 4);
+        {
+            const CodeWrite writing;
+            std::memcpy(code.region.rw + (stub - code.region.rx), &b, 4);
+        }
         flushCode(stub, 4);
         code.entries[index] = entry;
         return;

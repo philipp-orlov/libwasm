@@ -28,6 +28,15 @@ void codeRegionDestroy(CodeRegion& region) noexcept;
 /// Puts memory behind the first `end` bytes of the region, before they are written. (Windows charges a section's
 /// memory when it is committed, so a region commits as it fills; elsewhere the pages come at the first touch.)
 bool codeRegionCommit(CodeRegion& region, std::size_t end) noexcept;
+/// While one lives, this thread can write to code regions (macOS on Apple silicon: a MAP_JIT region is either
+/// written or run, for each thread). Every write through `rw` is in one.
+struct CodeWrite
+{
+    CodeWrite() noexcept;
+    ~CodeWrite();
+    CodeWrite(const CodeWrite&) = delete;
+    CodeWrite& operator=(const CodeWrite&) = delete;
+};
 /// Tells the processor that the instructions at `rx` changed.
 void flushCode(void* rx, std::size_t bytes) noexcept;
 
