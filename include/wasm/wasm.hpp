@@ -369,6 +369,12 @@ public:
     void call(const Val* args, Val* results) const;
     /// The same in place: `slots` holds the arguments and receives the results, and has room for the larger count.
     void callInPlace(Val* slots) const;
+    /// Whether it is compiled code and nothing of the host's can run while it does: neither it nor what it calls has a
+    /// call of an import, an indirect call, a growth or a store of a reference. Reads their code: ask once.
+    bool staysInside() const;
+    /// `callInPlace` of a function that stays inside, given by its funcref value, for a caller that calls it very often.
+    /// Throws nothing: false when it failed, with what `callInPlace` would throw in `error`.
+    static bool callInside(void* ref, Val* slots, std::exception_ptr& error) noexcept;
     /// The funcref value of this function, and the function of a funcref value (null for a null reference). The
     /// handle keeps the function's instance alive; the bare value does not.
     void* ref() const noexcept { return ref_; }

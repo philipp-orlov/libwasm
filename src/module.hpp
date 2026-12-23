@@ -119,7 +119,15 @@ struct ModuleData
 void decodeModule(ModuleData& data);
 /// Validates the body of defined function `index` (0 is the first one the module defines), and marks the tables that
 /// it writes.
-void validateFunction(const ModuleData& m, std::uint32_t index, std::vector<bool>& tablesWritten);
+/// `calls`, when given, receives what the function calls.
+struct Calls
+{
+    std::vector<std::uint32_t> direct;  ///< function indexes
+    bool out = false;  ///< it may reach the host: an indirect call, a growth, a store of a reference
+};
+void validateFunction(const ModuleData& m, std::uint32_t index, std::vector<bool>& tablesWritten, Calls* calls = nullptr);
+/// Whether nothing of the host's can run while defined function `index` does (by what it and all it calls contain).
+bool staysInside(const ModuleData& m, std::uint32_t index);
 /// The number for a function type, the same for equal types across all modules of the process.
 std::uint32_t internType(const FuncType& type);
 

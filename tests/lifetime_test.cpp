@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <map>
 #include <memory>
 #include <set>
@@ -359,6 +360,52 @@ std::map<std::pair<const void*, const void*>, int> gEdges;
 std::vector<const void*> gGone;
 int gDrops = 0;
 
+/// Which functions stay inside (`Function::staysInside`), and `callInside` of each: its result or its trap, once.
+void staysInside()
+{
+    Bytes m = header();
+    section(m, 1, kTypes);
+    section(m, 2, {0x01, IMPORT_H});
+    section(m, 3, {0x08, 0, 0, 0, 0, 0, 0, 0, 0});
+    section(m, 4, {0x01, 0x70, 0x00, 0x01});
+    section(m, 5, {0x01, 0x00, 0x01});
+    section(m, 7, {0x08, 1, 'a', 0, 1, 1, 'b', 0, 2, 1, 'c', 0, 3, 1, 'd', 0, 4, 1, 'e', 0, 5, 1, 'f', 0, 6, 1, 'g', 0, 7, 1, 'h', 0, 8});
+    section(m, 10, {0x08, 0x04, 0x00, 0x41, 0x2A, 0x0B,               // a: 42
+                    0x06, 0x00, 0x10, 0x00, 0x41, 0x01, 0x0B,         // b: the host function, then 1
+                    0x04, 0x00, 0x10, 0x02, 0x0B,                     // c: b
+                    0x07, 0x00, 0x10, 0x01, 0x10, 0x01, 0x6A, 0x0B,   // d: a + a
+                    0x07, 0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0B,   // e: element 0 of the table
+                    0x06, 0x00, 0x41, 0x01, 0x40, 0x00, 0x0B,         // f: grows the memory
+                    0x04, 0x00, 0x10, 0x07, 0x0B,                     // g: itself, without an end
+                    0x07, 0x00, 0x41, 0x01, 0x41, 0x00, 0x6D, 0x0B}); // h: 1 / 0
+    auto alive = std::make_shared<int>(0);
+    auto h = hostFunction(alive);
+    auto i = wasm::Instance::create(compile(m), {wasm::Extern(h)});
+    CHECK(!h->staysInside());
+    const auto stays = [&](const char* name) { return i->exportedFunction(name)->staysInside(); };
+    const bool native = std::strcmp(wasm::backendName(), "interpreter") != 0;  // (the interpreter has no such call)
+    for (const char* name : {"a", "d", "g", "h"})
+        CHECK(stays(name) == native);
+    CHECK(!stays("b") && !stays("c") && !stays("e") && !stays("f"));
+    const auto call = [&](const char* name) -> std::string {
+        wasm::Val slot{};
+        std::exception_ptr error;
+        if (wasm::Function::callInside(i->exportedFunction(name)->ref(), &slot, error))
+            return std::to_string(slot.i32);
+        try {
+            std::rethrow_exception(error);
+        } catch (const wasm::Error& e) {
+            return e.what();
+        }
+    };
+    for (int round = 0; round < 3; ++round) {
+        CHECK(call("a") == "42");
+        CHECK(call("d") == "84");
+        CHECK(call("h") == wasm::toString(wasm::Trap::IntegerDivideByZero));
+        CHECK(call("g") == wasm::toString(wasm::Trap::StackExhausted));
+    }
+}
+
 void lifeHooks()
 {
     wasm::LifeHooks hooks;
@@ -452,6 +499,7 @@ int main(int argc, char** argv)
     cycles();
     externRefs();
     ranges();
+    staysInside();
     lifeHooks();
     if (gFailed) {
         std::printf("%d failed\n", gFailed);

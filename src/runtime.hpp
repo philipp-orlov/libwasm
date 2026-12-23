@@ -308,6 +308,9 @@ bool jitInitModule(const ModuleData& m, CodeData& code);
 /// Compiles defined function `index` now, if it is not compiled yet.
 void jitCompile(const ModuleData& m, std::uint32_t index);
 void jitInvoke(FuncRef* f, Val* slots);
+/// The same for a function that stays inside (`Function::staysInside`), from a caller that calls it very often: false when
+/// it has to be called the other way (nothing ran), or `failed` set to 1 + the trap that ended it.
+bool jitInvokeInside(FuncRef* f, Val* slots, int& failed) noexcept;
 /// The native entry of a host function of this type.
 void* jitHostEntry(const FuncType& type);
 [[noreturn]] void jitRaise(int trap);

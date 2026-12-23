@@ -293,6 +293,29 @@ std::shared_ptr<Function> Function::create(const FuncType& type, HostFunction fn
 }
 const FuncType& Function::type() const noexcept { return *ref_->type; }
 std::uint32_t Function::index() const noexcept { return ref_->index; }
+bool Function::staysInside() const
+{
+    if (ref_->host || !detail::nativeCode())
+        return false;
+    const detail::ModuleData& m = *ref_->instance->module;
+    return detail::staysInside(m, ref_->index - m.numImportedFuncs);
+}
+bool Function::callInside(void* ref, Val* slots, std::exception_ptr& error) noexcept
+{
+    auto* f = static_cast<detail::FuncRef*>(ref);
+    int failed = 0;
+    if (!f->host && detail::nativeCode() && detail::jitInvokeInside(f, slots, failed) && !failed) [[likely]]
+        return true;
+    try {
+        if (failed)
+            throw Error(Error::Kind::Trap, toString(Trap(failed - 1)), Trap(failed - 1));
+        fromRef(ref)->callInPlace(slots);
+        return true;
+    } catch (...) {
+        error = std::current_exception();
+        return false;
+    }
+}
 void Function::callInPlace(Val* slots) const
 {
     // Compiled code with no stop in invoke on the way.

@@ -2089,6 +2089,23 @@ void jitInvoke(FuncRef* f, Val* slots)
     throw Error(Error::Kind::Trap, toString(code), code);
 }
 
+bool jitInvokeInside(FuncRef* f, Val* slots, int& failed) noexcept
+{
+    ThreadState* const ts = tThreadState;
+    if (!ts || ts->activation || !ts->stackLowKnown || !ts->pending.empty() || !f->enter) [[unlikely]]
+        return false;
+    // (No host function runs, so nothing asks this thread's state for the limit or the activation before this one.)
+    char* const limit = WASM_STACK_HERE() - gConfig.maxStack;
+    f->instance->stackLimit = ts->stackLow ? std::max(limit, ts->stackLow + 131072) : limit;
+    Activation act;
+    ts->activation = &act;
+    ts->inNative = true;
+    failed = reinterpret_cast<int (WASM_JIT_ABI*)(void*, InstanceData*, Val*, Activation*)>(f->enter)(f->entry, f->instance, slots, &act);
+    ts->inNative = false;
+    ts->activation = nullptr;
+    return true;
+}
+
 }  // namespace detail
 }  // namespace wasm
 

@@ -95,6 +95,11 @@ compiles its scripts to images at build time can take `source()` (an expression:
 the object) and `natives(ctx)` apart. pechka and libwebkit use it; their tests (pechka's `tests/js/webassembly.mjs`)
 are its tests.
 
+A call of an export from JavaScript has a short way. It is for a function whose parameters and result are `i32`, `f32` or `f64`,
+and which `Function::staysInside()` says cannot reach the host: no import, no indirect call, no growth, no store of a
+reference. libscript then calls `Function::callInside` from its compiled code, with no arguments array. Any other export
+takes the general way.
+
 ## Build and test
 
 ```sh

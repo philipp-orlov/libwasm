@@ -32,10 +32,12 @@ struct Validator
     std::vector<std::uint8_t> stack;
     std::vector<Ctrl> ctrls;
     std::vector<bool>& written;
+    Calls* calls;
 
-    Validator(const ModuleData& module, const FuncBody& body, const FuncType& type, std::vector<bool>& tablesWritten)
+    Validator(const ModuleData& module, const FuncBody& body, const FuncType& type, std::vector<bool>& tablesWritten,
+              Calls* found)
         : m(module), r(module.bytes.data(), module.bytes.data() + body.begin, module.bytes.data() + body.end), sig(type),
-          written(tablesWritten) {}
+          written(tablesWritten), calls(found) {}
 
     void push(std::uint8_t t) { stack.push_back(t); }
     void push(ValType t) { stack.push_back(std::uint8_t(t)); }
@@ -201,6 +203,8 @@ struct Validator
 
         while (!ctrls.empty()) {
             const std::uint8_t op = r.u8();
+            if (calls && (op == 0x11 || op == 0x26 || op == 0x40))
+                calls->out = true;
             switch (op) {
                 case 0x00: setUnreachable(); break;
                 case 0x01: break;
@@ -281,6 +285,8 @@ struct Validator
                     const std::uint32_t f = r.u32();
                     if (f >= m.funcTypes.size())
                         r.fail("unknown function");
+                    if (calls)
+                        calls->direct.push_back(f);
                     const FuncType& t = m.funcType(f);
                     popAll(t.params);
                     pushAll(t.results);
@@ -346,6 +352,8 @@ struct Validator
                         if (!m.globals[x].type.isMutable)
                             r.fail("global is immutable");
                         pop(m.globals[x].type.type);
+                        if (calls && (m.globals[x].type.type == ValType::FuncRef || m.globals[x].type.type == ValType::ExternRef))
+                            calls->out = true;
                     }
                     break;
                 }
@@ -431,6 +439,8 @@ struct Validator
     void prefixed()
     {
         const std::uint32_t sub = r.u32();
+        if (calls && sub >= 12)  // (the instructions on tables)
+            calls->out = true;
         switch (sub) {
             case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: {
                 const NumericSig& s = kNumericSigs[kFirstSatOp - kFirstNumericOp + sub];
@@ -518,10 +528,40 @@ struct Validator
 
 }  // namespace
 
-void validateFunction(const ModuleData& m, std::uint32_t index, std::vector<bool>& tablesWritten)
+void validateFunction(const ModuleData& m, std::uint32_t index, std::vector<bool>& tablesWritten, Calls* calls)
 {
-    Validator v(m, m.bodies[index], m.funcType(m.numImportedFuncs + index), tablesWritten);
+    Validator v(m, m.bodies[index], m.funcType(m.numImportedFuncs + index), tablesWritten, calls);
     v.run();
+}
+
+bool staysInside(const ModuleData& m, std::uint32_t index)
+{
+    // (Reads the functions again: asked once for a function that is called often. A large part of a program is not read.)
+    std::size_t budget = std::size_t(256) << 10;
+    std::vector<bool> written(m.tables.size()), seen(m.bodies.size());
+    std::vector<std::uint32_t> todo{index};
+    seen[index] = true;
+    while (!todo.empty()) {
+        const std::uint32_t at = todo.back();
+        todo.pop_back();
+        const std::size_t bytes = m.bodies[at].end - m.bodies[at].begin;
+        if (bytes > budget)
+            return false;
+        budget -= bytes;
+        Calls calls;
+        validateFunction(m, at, written, &calls);
+        if (calls.out)
+            return false;
+        for (std::uint32_t f : calls.direct) {
+            if (f < m.numImportedFuncs)
+                return false;
+            if (!seen[f - m.numImportedFuncs]) {
+                seen[f - m.numImportedFuncs] = true;
+                todo.push_back(f - m.numImportedFuncs);
+            }
+        }
+    }
+    return true;
 }
 
 }  // namespace detail

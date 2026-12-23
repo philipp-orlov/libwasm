@@ -998,11 +998,41 @@ struct NumberCall
     std::shared_ptr<wasm::Function> f;
     wasm::FuncType type;
     std::unique_ptr<Anchor> anchor;  // when the JavaScript function is the function's object (see `find`)
+    void* ref = nullptr;             // of `f`, for `directCall`
+    std::exception_ptr failed;       // what ended a `directCall`: the engine calls `numberCall` next, which throws it
 };
+
+/// The call from compiled JavaScript (`script::Context::NumberEntry`), for a function during which nothing of the host's runs.
+int directCall(void* target, std::uint64_t* slots) noexcept
+{
+    static_assert(sizeof(Val) == sizeof(std::uint64_t));
+    NumberCall& c = *static_cast<NumberCall*>(target);
+    return wasm::Function::callInside(c.ref, reinterpret_cast<Val*>(slots), c.failed) ? 0 : 1;
+}
+
+bool directEntry(void* data, script::Context::NumberEntry& out)
+{
+    NumberCall& c = *static_cast<NumberCall*>(data);
+    if (c.type.params.size() > script::Context::NumberEntry::kMost || !c.f->staysInside())
+        return false;
+    const auto kindOf = [](ValType t) {
+        return t == ValType::I32   ? script::Context::NumberEntry::Int32
+               : t == ValType::F32 ? script::Context::NumberEntry::Float
+                                   : script::Context::NumberEntry::Double;
+    };
+    for (ValType t : c.type.params)
+        out.params[out.count++] = kindOf(t);
+    if (!c.type.results.empty())
+        out.result = kindOf(c.type.results[0]);
+    c.ref = c.f->ref();
+    out.call = &directCall;
+    out.target = &c;
+    return true;
+}
 
 double numberCall(void* data, const double* args, std::size_t)
 {
-    const NumberCall& c = *static_cast<const NumberCall*>(data);
+    NumberCall& c = *static_cast<NumberCall*>(data);
     Val slots[16];
     const std::size_t np = c.type.params.size();
     for (std::size_t i = 0; i < np; ++i) {
@@ -1015,6 +1045,8 @@ double numberCall(void* data, const double* args, std::size_t)
     {
         const InWasm in(*c.st);  // (the function may call one of the host's that hands it an externref)
         try {
+            if (c.failed) [[unlikely]]
+                std::rethrow_exception(std::exchange(c.failed, nullptr));
             c.f->callInPlace(slots);
         } catch (const wasm::Error& e) {
             rethrow(*c.st, e);
@@ -1044,7 +1076,7 @@ Value callable(const std::shared_ptr<State>& st, const std::shared_ptr<wasm::Fun
         Value fn;
         try {
             fn = st->ctx.numberFunction(name, &numberCall, call, int(np), nr == 1,
-                                        [](void* data) { delete static_cast<NumberCall*>(data); });
+                                        [](void* data) { delete static_cast<NumberCall*>(data); }, &directEntry);
         } catch (...) {
             delete call;
             throw;
